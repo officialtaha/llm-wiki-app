@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import os
 from typing import Any
 
 from wiki_engine import DATA_ROOT
 
 STATE_PATH = DATA_ROOT / "state.json"
 DEFAULT_STATE: dict[str, Any] = {"ingest_count": 0}
+
+
+def maintain_every_n() -> int:
+    """How often to auto-run maintain after successful ingests (env MAINTAIN_EVERY_N_INGESTS)."""
+    raw = (os.environ.get("MAINTAIN_EVERY_N_INGESTS") or "5").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 5
+    return max(1, n)
 
 
 def load_state() -> dict[str, Any]:
@@ -44,7 +54,9 @@ def record_ingest_success() -> dict[str, Any]:
     state["ingest_count"] = int(state.get("ingest_count") or 0) + 1
     save_state(state)
     count = state["ingest_count"]
+    every = maintain_every_n()
     return {
         "ingest_count": count,
-        "run_maintain": count > 0 and count % 10 == 0,
+        "maintain_every_n": every,
+        "run_maintain": count > 0 and count % every == 0,
     }

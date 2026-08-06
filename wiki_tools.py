@@ -80,6 +80,24 @@ def tool_read_page(path: str) -> dict[str, Any]:
     return wiki_engine.read_page(rel)
 
 
+def _stamp_generated_at(rel: str, content: str) -> str:
+    """Force generated.at to real server UTC on every non-reserved write."""
+    from okf_frontmatter import dump_frontmatter, is_reserved, now_iso, split_frontmatter
+
+    name = Path(rel).name
+    if is_reserved(name):
+        return content
+    meta, body = split_frontmatter(content)
+    if meta is None:
+        meta = {}
+        body = content
+    gen = dict(meta["generated"]) if isinstance(meta.get("generated"), dict) else {}
+    gen["at"] = now_iso()
+    gen.setdefault("by", "agent/llm-wiki")
+    meta["generated"] = gen
+    return dump_frontmatter(meta, body)
+
+
 def tool_write_page(path: str, content: str) -> dict[str, Any]:
     """Write a wiki page. Hard-rejects any path outside wiki/ (including raw/)."""
     rel = _normalize_wiki_rel(path)
@@ -93,6 +111,7 @@ def tool_write_page(path: str, content: str) -> dict[str, Any]:
     if not isinstance(content, str):
         content = str(content)
 
+    content = _stamp_generated_at(rel, content)
     target = wiki_engine._safe_wiki_path(rel)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")

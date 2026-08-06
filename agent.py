@@ -4,17 +4,38 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from llm_client import LLMError, chat_completion_turn, extract_json_object
+from okf_frontmatter import now_iso
 from wiki_engine import SCHEMA_PATH, wiki_exists
 from wiki_tools import TOOL_DEFINITIONS, execute_tool, tool_result_summary
 
 logger = logging.getLogger(__name__)
 
 MAX_ITERATIONS = 15
+
+
+def prefer_native_tools_from_env() -> bool:
+    """PREFER_NATIVE_TOOLS env (default true). false → start in ReAct for demos."""
+    raw = (os.environ.get("PREFER_NATIVE_TOOLS") or "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _clock_preamble() -> str:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = now_iso()
+    return (
+        f"Current UTC date: {today}\n"
+        f"Current UTC timestamp: {stamp}\n"
+        "Use these exact values for log headings and generated.at — "
+        "never invent past years (e.g. 2024).\n"
+        "Note: write_page overwrites generated.at with server UTC automatically.\n\n"
+    )
 
 _HERMES_START = "<tool_call>"
 _HERMES_END = "</tool_call>"
@@ -42,6 +63,7 @@ def _load_schema() -> str:
 def _format_event(event: str, payload: dict[str, Any] | None) -> str:
     payload = payload or {}
     event = (event or "").strip().lower()
+    clock = _clock_preamble()
     if event == "ingest":
         sources = payload.get("sources") or []
         if payload.get("raw_path"):
@@ -56,7 +78,8 @@ def _format_event(event: str, payload: dict[str, Any] | None) -> str:
                 uniq.append(s)
         src_list = "\n".join(f"- `{s}`" for s in uniq) or "- (none listed — inspect raw/)"
         return (
-            "EVENT: ingest\n\n"
+            clock
+            + "EVENT: ingest\n\n"
             "A new immutable source was saved under raw/. Follow the INGEST workflow in SCHEMA.\n"
             f"Sources to process:\n{src_list}\n\n"
             "Required before you finish:\n"
@@ -78,7 +101,8 @@ def _format_event(event: str, payload: dict[str, Any] | None) -> str:
             hist_lines.append(f"{role}: {content}")
         hist = "\n".join(hist_lines) if hist_lines else "(none)"
         return (
-            "EVENT: ask\n\n"
+            clock
+            + "EVENT: ask\n\n"
             "Follow the QUERY workflow in SCHEMA.\n"
             f"Question: {question}\n\n"
             f"Recent chat history:\n{hist}\n\n"
@@ -86,7 +110,8 @@ def _format_event(event: str, payload: dict[str, Any] | None) -> str:
         )
     if event == "maintain":
         return (
-            "EVENT: maintain\n\n"
+            clock
+            + "EVENT: maintain\n\n"
             "Follow the MAINTAIN checklist in SCHEMA (including OKF version watch).\n"
             "Use tools. End with a maintenance report as your final response."
         )
@@ -457,11 +482,12 @@ def run(
     model: str,
     payload: dict[str, Any] | None = None,
     *,
-    prefer_native_tools: bool = True,
+    prefer_native_tools: bool | None = None,
     on_event: Any | None = None,
 ) -> dict[str, Any]:
     """Run the agent for one event. Returns answer/summary + tool_trace.
 
+    prefer_native_tools: None → read PREFER_NATIVE_TOOLS env (default true).
     on_event: optional callback(dict) invoked for each tool_trace entry as it is appended
     (used for SSE activity feeds).
     """
@@ -469,6 +495,8 @@ def run(
         raise RuntimeError("Wiki does not exist. Create it first.")
     if not (model or "").strip():
         raise ValueError("model is required")
+    if prefer_native_tools is None:
+        prefer_native_tools = prefer_native_tools_from_env()
 
     schema = _load_schema()
     user_event = _format_event(event, payload)
