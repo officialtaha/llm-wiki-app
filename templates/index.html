@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LLM Wiki</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Sora:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <span class="logo" aria-hidden="true"></span>
+        <div>
+          <strong>LLM Wiki</strong>
+          <span class="muted">Knowledge base chat</span>
+        </div>
+      </div>
+
+      <section class="side-block">
+        <h2>Sources</h2>
+        <ul id="sources-list" class="tree"></ul>
+        <p class="empty-hint" id="sources-empty">No sources yet.</p>
+      </section>
+
+      <section class="side-block grow">
+        <h2>Wiki pages</h2>
+        <ul id="pages-list" class="tree"></ul>
+        <p class="empty-hint" id="pages-empty">Create a wiki to begin.</p>
+      </section>
+
+      <p id="wiki-meta" class="wiki-meta muted"></p>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <button type="button" class="ghost icon-btn" id="toggle-sidebar" title="Toggle sidebar">☰</button>
+
+        <label class="field">
+          <span>Model</span>
+          <select id="model-select" disabled>
+            <option value="">Loading…</option>
+          </select>
+        </label>
+
+        <button type="button" id="create-wiki" class="primary">Create Wiki</button>
+
+        <label class="field">
+          <span>Action</span>
+          <select id="action-select">
+            <option value="">Chat</option>
+            <option value="lint">Lint wiki</option>
+          </select>
+        </label>
+
+        <label class="attach">
+          <input type="file" id="file-input" accept=".txt,.md,.markdown,.pdf,text/plain,text/markdown,application/pdf" hidden />
+          <span class="attach-btn">Attach file</span>
+        </label>
+
+        <button type="button" id="compile-wiki" class="primary" title="Build wiki pages from raw sources (Karpathy structure-from-raw; optional LLM entity polish)">
+          Compile into wiki
+        </button>
+
+        <button type="button" id="clean-wiki" class="danger" title="Delete all sources and wiki pages">
+          Clean knowledge base
+        </button>
+      </header>
+
+      <div class="workspace">
+        <section class="chat-pane">
+          <div id="messages" class="messages" aria-live="polite"></div>
+          <form id="chat-form" class="composer">
+            <textarea id="prompt" rows="2" placeholder="Ask the wiki a question…" autocomplete="off"></textarea>
+            <button type="submit" id="send-btn" class="primary">Send</button>
+          </form>
+          <p id="status" class="status" role="status"></p>
+        </section>
+
+        <section class="reader-pane" id="reader-pane" hidden>
+          <div class="reader-head">
+            <h2 id="reader-title">Page</h2>
+            <button type="button" class="ghost" id="close-reader">Close</button>
+          </div>
+          <article id="reader-body" class="reader-body prose"></article>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

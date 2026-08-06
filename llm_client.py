@@ -1,0 +1,244 @@
+"""OpenAI-compatible client for hiperc2 LLM API."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any
+
+import requests
+
+API_BASE = "http://hiperc2.buffalostate.edu:1234/v1"
+DEFAULT_TIMEOUT = 180
+# #region agent log
+_DEBUG_LOG = "/home/mian/.cursor/debug-e5a3be.log"
+
+
+def _dbg(hypothesis_id: str, location: str, message: str, data: dict[str, Any] | None = None) -> None:
+    try:
+        payload = {
+            "sessionId": "e5a3be",
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data or {},
+            "timestamp": int(time.time() * 1000),
+        }
+        with open(_DEBUG_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+# #endregion
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+def is_chat_model(model: str) -> bool:
+    lower = (model or "").lower()
+    return bool(model) and "embed" not in lower and "embedding" not in lower
+
+
+def list_models(timeout: int = 30) -> list[str]:
+    resp = requests.get(f"{API_BASE}/models", timeout=timeout)
+    resp.raise_for_status()
+    payload = resp.json()
+    models: list[str] = []
+    for item in payload.get("data", []):
+        model_id = (item.get("id") or "").strip()
+        if model_id:
+            models.append(model_id)
+    models.sort()
+    return models
+
+
+def chat_completion(
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.3,
+    timeout: int = DEFAULT_TIMEOUT,
+    max_tokens: int | None = 2048,
+    retries: int = 1,
+) -> str:
+    if not is_chat_model(model):
+        raise LLMError(
+            f"`{model}` is not a chat model. Pick something like qwen/qwen3.5-9b "
+            "or google/gemma-4-12b-qat."
+        )
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+
+    # #region agent log
+    prompt_chars = sum(len(m.get("content") or "") for m in messages)
+    _dbg(
+        "A",
+        "llm_client.py:chat_completion:entry",
+        "chat_completion start",
+        {
+            "model": model,
+            "timeout": timeout,
+            "max_tokens": max_tokens,
+            "retries": retries,
+            "prompt_chars": prompt_chars,
+        },
+    )
+    # #endregion
+
+    last_error: Exception | None = None
+    attempts = max(1, retries + 1)
+    for attempt in range(attempts):
+        t0 = time.time()
+        try:
+            resp = requests.post(
+                f"{API_BASE}/chat/completions",
+                json=payload,
+                timeout=timeout,
+            )
+            elapsed_ms = int((time.time() - t0) * 1000)
+            if not resp.ok:
+                # #region agent log
+                _dbg(
+                    "A",
+                    "llm_client.py:chat_completion:http_error",
+                    "non-OK LLM response",
+                    {
+                        "model": model,
+                        "attempt": attempt,
+                        "status": resp.status_code,
+                        "body": resp.text[:500],
+                        "elapsed_ms": elapsed_ms,
+                    },
+                )
+                # #endregion
+                raise LLMError(f"LLM API {resp.status_code}: {resp.text[:800]}")
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise LLMError("LLM returned no choices")
+            message = choices[0].get("message") or {}
+            content = message.get("content") or choices[0].get("text") or ""
+            # Some models (e.g. qwen thinking) put text in reasoning_content
+            if not str(content).strip():
+                content = message.get("reasoning_content") or ""
+            if not str(content).strip():
+                raise LLMError("LLM returned empty content")
+            # #region agent log
+            _dbg(
+                "B",
+                "llm_client.py:chat_completion:success",
+                "LLM response OK",
+                {
+                    "model": model,
+                    "attempt": attempt,
+                    "elapsed_ms": elapsed_ms,
+                    "content_chars": len(content),
+                    "content_head": content[:200],
+                    "had_reasoning_fallback": not bool(
+                        (message.get("content") or choices[0].get("text") or "").strip()
+                    ),
+                },
+            )
+            # #endregion
+            return content
+        except requests.Timeout as exc:
+            elapsed_ms = int((time.time() - t0) * 1000)
+            last_error = exc
+            # #region agent log
+            _dbg(
+                "B",
+                "llm_client.py:chat_completion:timeout",
+                "LLM read/connect timeout",
+                {
+                    "model": model,
+                    "attempt": attempt,
+                    "elapsed_ms": elapsed_ms,
+                    "timeout": timeout,
+                    "error": str(exc),
+                },
+            )
+            # #endregion
+            if attempt + 1 >= attempts:
+                break
+        except requests.ConnectionError as exc:
+            elapsed_ms = int((time.time() - t0) * 1000)
+            last_error = exc
+            # #region agent log
+            _dbg(
+                "E",
+                "llm_client.py:chat_completion:conn_error",
+                "LLM connection error",
+                {
+                    "model": model,
+                    "attempt": attempt,
+                    "elapsed_ms": elapsed_ms,
+                    "error": str(exc),
+                },
+            )
+            # #endregion
+            if attempt + 1 >= attempts:
+                break
+        except LLMError as exc:
+            last_error = exc
+            if attempt + 1 >= attempts:
+                break
+    raise LLMError(f"LLM request failed after {attempts} attempt(s): {last_error}")
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    """Parse a JSON object from model output, tolerating markdown fences."""
+    cleaned = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            # #region agent log
+            _dbg(
+                "C",
+                "llm_client.py:extract_json:no_object",
+                "no JSON object found",
+                {"text_head": text[:300], "text_chars": len(text)},
+            )
+            # #endregion
+            raise LLMError("Could not find JSON object in model response")
+        cleaned = cleaned[start : end + 1]
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        # #region agent log
+        _dbg(
+            "C",
+            "llm_client.py:extract_json:invalid",
+            "invalid JSON",
+            {"error": str(exc), "cleaned_head": cleaned[:300]},
+        )
+        # #endregion
+        raise LLMError(f"Invalid JSON from model: {exc}") from exc
+    if not isinstance(data, dict):
+        raise LLMError("Expected a JSON object from model")
+    # #region agent log
+    _dbg(
+        "C",
+        "llm_client.py:extract_json:ok",
+        "JSON parsed",
+        {
+            "keys": list(data.keys()),
+            "concepts": len(data.get("concepts") or []),
+            "entities": len(data.get("entities") or []),
+        },
+    )
+    # #endregion
+    return data
