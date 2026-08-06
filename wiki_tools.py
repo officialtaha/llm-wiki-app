@@ -409,7 +409,31 @@ _HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
 
 def execute_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
     """Dispatch a tool by name. Returns a result dict; never raises for unknown→error dict."""
-    args = args or {}
+    args = dict(args or {})
+    # Compatibility: models invent "append"; implement via read+write under wiki/ only.
+    if name == "append":
+        path = str(args.get("path") or "")
+        chunk = args.get("content")
+        if chunk is None:
+            chunk = ""
+        try:
+            existing = ""
+            try:
+                existing = tool_read_page(path).get("content") or ""
+            except FileNotFoundError:
+                existing = ""
+            if existing and not existing.endswith("\n"):
+                existing += "\n"
+            merged = existing + str(chunk)
+            if not merged.endswith("\n"):
+                merged += "\n"
+            result = tool_write_page(path, merged)
+            result = dict(result)
+            result["summary"] = f"append→write {result.get('path', path)}"
+            return result
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "summary": f"append failed: {exc}"}
+
     handler = _HANDLERS.get(name)
     if handler is None:
         return {"ok": False, "error": f"unknown tool: {name}"}

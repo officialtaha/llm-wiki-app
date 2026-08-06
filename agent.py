@@ -57,7 +57,14 @@ def _format_event(event: str, payload: dict[str, Any] | None) -> str:
             "EVENT: ingest\n\n"
             "A new immutable source was saved under raw/. Follow the INGEST workflow in SCHEMA.\n"
             f"Sources to process:\n{src_list}\n\n"
-            "Use tools. End with a short final summary of pages updated and conflicts flagged."
+            "Required before you finish:\n"
+            "1. write_page the Source page under wiki/sources/\n"
+            "2. create/update related concept/entity pages with OKF links\n"
+            "3. write_page wiki/index.md (keep okf_version: \"0.2\" frontmatter)\n"
+            "4. write_page wiki/log.md with an ingest entry appended (read then rewrite full file, "
+            "or use append if you must — it maps to write under wiki/)\n"
+            "5. git_commit with message: ingest: <source>, updated N pages, M conflicts flagged\n\n"
+            "Then end with a short final summary."
         )
     if event == "ask":
         question = (payload.get("question") or "").strip()
