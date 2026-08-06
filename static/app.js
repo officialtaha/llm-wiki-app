@@ -52,16 +52,116 @@ function formatToolTrace(trace) {
   if (!trace || !trace.length) return "";
   const lines = ["", "### Tool trace", ""];
   for (const step of trace) {
-    if (step.type === "tool_call") {
+    if (step.type === "tool_call" || step.type === "hermes_xml" || step.type === "autofill") {
       const args = JSON.stringify(step.args || {});
       lines.push(
-        `- **[${step.iteration}] ${step.name}** (${step.mode || "?"}): \`${args.slice(0, 200)}\` → ${step.result_summary || ""}`
+        `- **[${step.iteration}] ${step.name}** (${step.type}/${step.mode || "?"}): \`${args.slice(0, 200)}\` → ${step.result_summary || ""}`
       );
     } else {
       lines.push(`- **[${step.iteration || "-"}] ${step.type}**: ${step.summary || ""}`);
     }
   }
   return lines.join("\n");
+}
+
+const activityList = document.getElementById("activity-list");
+const activityFeed = document.getElementById("activity-feed");
+
+function clearActivity() {
+  if (activityList) activityList.innerHTML = "";
+}
+
+function pushActivity(text, cls = "") {
+  if (!activityList) return;
+  const li = document.createElement("li");
+  if (cls) li.className = cls;
+  li.textContent = text;
+  activityList.appendChild(li);
+  activityList.scrollTop = activityList.scrollHeight;
+  if (activityFeed) activityFeed.open = true;
+}
+
+function formatActivityEntry(entry) {
+  if (!entry) return "";
+  if (entry.type === "tool_call" || entry.type === "hermes_xml" || entry.type === "autofill") {
+    const args = entry.args ? JSON.stringify(entry.args).slice(0, 120) : "";
+    return `[${entry.iteration || "-"}] ${entry.type}/${entry.mode || "?"} ${entry.name || ""} ${args} → ${entry.result_summary || ""}`;
+  }
+  return `[${entry.iteration || "-"}] ${entry.type}: ${entry.summary || ""}`;
+}
+
+async function streamAgent(url, { method = "POST", headers = {}, body = null } = {}) {
+  clearActivity();
+  pushActivity("stream starting…");
+  const res = await fetch(url, {
+    method,
+    headers: {
+      Accept: "text/event-stream",
+      ...(headers || {}),
+    },
+    body,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let msg = errText;
+    try {
+      msg = JSON.parse(errText).error || errText;
+    } catch (_) {
+      /* keep text */
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+  if (!res.body || !(res.headers.get("content-type") || "").includes("text/event-stream")) {
+    const data = await res.json();
+    if (data.tool_trace) {
+      for (const step of data.tool_trace) {
+        pushActivity(formatActivityEntry(step), step.ok === false ? "error" : "ok");
+      }
+    }
+    return data;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalPayload = null;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let sep;
+    while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      const chunk = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      let eventName = "message";
+      let dataLine = "";
+      for (const line of chunk.split("\n")) {
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+      }
+      if (!dataLine) continue;
+      let data;
+      try {
+        data = JSON.parse(dataLine);
+      } catch (_) {
+        continue;
+      }
+      if (eventName === "tool" || eventName === "status" || eventName === "maintain_start" || eventName === "state") {
+        if (eventName === "tool") {
+          pushActivity(formatActivityEntry(data), data.ok === false ? "error" : "ok");
+        } else {
+          pushActivity(`${eventName}: ${data.summary || JSON.stringify(data).slice(0, 160)}`);
+        }
+      } else if (eventName === "final") {
+        finalPayload = data;
+        pushActivity("final received", "ok");
+      } else if (eventName === "error") {
+        throw new Error(data.error || "Agent stream error");
+      }
+    }
+  }
+  if (!finalPayload) throw new Error("Stream ended without final event");
+  return finalPayload;
 }
 
 function appendAgentResult(data, fallback) {
@@ -311,10 +411,12 @@ fileInput.addEventListener("change", async () => {
     const body = new FormData();
     body.append("file", file);
     body.append("model", model);
-    const res = await fetch("/api/wiki/ingest", { method: "POST", body });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Attach failed");
+    body.append("stream", "1");
+    const data = await streamAgent("/api/wiki/ingest?stream=1", { method: "POST", body });
     appendAgentResult(data, "Ingest complete.");
+    if (data.maintain && data.maintain.summary) {
+      appendMessage("system", "Auto-maintain:\n\n" + data.maintain.summary, { html: true });
+    }
     await refreshWikiLists();
     setStatus(`Ingest finished (${data.iterations || 0} tool calls, mode=${data.mode || "?"})`);
   } catch (err) {
@@ -333,13 +435,11 @@ compileWikiBtn.addEventListener("click", async () => {
   appendMessage("user", "Compile / agent-ingest pending sources");
   setStatus("Agent ingest for pending sources…");
   try {
-    const res = await fetch("/api/wiki/compile", {
+    const data = await streamAgent("/api/wiki/compile?stream=1", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model }),
+      body: JSON.stringify({ model, stream: true }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Compile failed");
     let detail = data.summary || data.answer || "Compile complete";
     if (data.compiled && data.compiled.length) {
       detail +=
@@ -370,13 +470,11 @@ actionSelect.addEventListener("change", async () => {
   appendMessage("user", "Maintain / lint the wiki");
   setStatus("Agent maintain running…");
   try {
-    const res = await fetch("/api/wiki/lint", {
+    const data = await streamAgent("/api/wiki/lint?stream=1", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model }),
+      body: JSON.stringify({ model, stream: true }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Lint failed");
     let detail = data.report || data.summary || "Lint complete";
     if (data.applied && data.applied.length) {
       detail += "\n\n**Fixes applied:**\n" + data.applied.map((x) => `- ${x}`).join("\n");
@@ -405,13 +503,11 @@ form.addEventListener("submit", async (event) => {
   setBusy(true);
   setStatus("Agent ask running…");
   try {
-    const res = await fetch("/api/chat", {
+    const data = await streamAgent("/api/chat?stream=1", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, question, history }),
+      body: JSON.stringify({ model, question, history, stream: true }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Chat failed");
     appendAgentResult(data, "(empty answer)");
     history.push({ role: "assistant", content: data.answer || data.summary || "" });
     await refreshWikiLists();

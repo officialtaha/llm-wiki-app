@@ -458,8 +458,13 @@ def run(
     payload: dict[str, Any] | None = None,
     *,
     prefer_native_tools: bool = True,
+    on_event: Any | None = None,
 ) -> dict[str, Any]:
-    """Run the agent for one event. Returns answer/summary + tool_trace."""
+    """Run the agent for one event. Returns answer/summary + tool_trace.
+
+    on_event: optional callback(dict) invoked for each tool_trace entry as it is appended
+    (used for SSE activity feeds).
+    """
     if not wiki_exists():
         raise RuntimeError("Wiki does not exist. Create it first.")
     if not (model or "").strip():
@@ -472,7 +477,16 @@ def run(
         {"role": "user", "content": user_event},
     ]
 
-    tool_trace: list[dict[str, Any]] = []
+    class _Trace(list):
+        def append(self, item):  # type: ignore[override]
+            super().append(item)
+            if on_event is not None:
+                try:
+                    on_event(item)
+                except Exception:  # noqa: BLE001
+                    logger.exception("on_event callback failed")
+
+    tool_trace: list[dict[str, Any]] = _Trace()
     # Sticky fallback: once native fails this run, stay on ReAct for all remaining iterations.
     native_disabled = not prefer_native_tools
     mode = "react" if native_disabled else "native"

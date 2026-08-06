@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
+import queue
+import threading
+from typing import Any
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 
 import agent
 import llm_client
 import wiki_engine
+import wiki_state
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
@@ -16,6 +21,109 @@ app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
 
 def _classic_mode() -> bool:
     return os.environ.get("WIKI_CLASSIC_MODE", "").strip() in {"1", "true", "yes", "on"}
+
+
+def _wants_stream() -> bool:
+    accept = (request.headers.get("Accept") or "").lower()
+    if "text/event-stream" in accept:
+        return True
+    if request.args.get("stream") in {"1", "true", "yes"}:
+        return True
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+        return bool(payload.get("stream"))
+    return (request.form.get("stream") or "").strip() in {"1", "true", "yes"}
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _run_agent_streaming(
+    event: str,
+    model: str,
+    payload: dict[str, Any],
+    *,
+    after_ingest: bool = False,
+) -> Response:
+    q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+
+    def on_event(entry: dict[str, Any]) -> None:
+        q.put(("tool", entry))
+
+    def worker() -> None:
+        try:
+            result = agent.run(event, model, payload, on_event=on_event)
+            maintain_result = None
+            state_info = None
+            if after_ingest and event == "ingest":
+                state_info = wiki_state.record_ingest_success()
+                q.put(("state", state_info))
+                if state_info.get("run_maintain"):
+                    q.put(
+                        (
+                            "maintain_start",
+                            {
+                                "summary": (
+                                    f"Auto-maintain after ingest "
+                                    f"#{state_info['ingest_count']}"
+                                )
+                            },
+                        )
+                    )
+                    maintain_result = agent.run(
+                        "maintain", model, {}, on_event=on_event
+                    )
+            q.put(
+                (
+                    "final",
+                    {
+                        "ok": True,
+                        "event": event,
+                        "answer": result.get("answer"),
+                        "summary": result.get("summary") or result.get("answer"),
+                        "tool_trace": result.get("tool_trace") or [],
+                        "mode": result.get("mode"),
+                        "iterations": result.get("iterations"),
+                        "hermes_xml_count": result.get("hermes_xml_count"),
+                        "status": wiki_engine.status(),
+                        "state": state_info,
+                        "maintain": (
+                            {
+                                "summary": maintain_result.get("summary"),
+                                "tool_trace": maintain_result.get("tool_trace"),
+                            }
+                            if maintain_result
+                            else None
+                        ),
+                    },
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            q.put(("error", {"error": str(exc)}))
+        finally:
+            q.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    @stream_with_context
+    def generate():
+        yield _sse("status", {"summary": f"agent {event} started", "model": model})
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            kind, data = item
+            yield _sse(kind, data)
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/")
@@ -34,7 +142,9 @@ def api_models():
 
 @app.get("/api/wiki/status")
 def api_wiki_status():
-    return jsonify(wiki_engine.status())
+    status = wiki_engine.status()
+    status["state"] = wiki_state.load_state()
+    return jsonify(status)
 
 
 @app.post("/api/wiki/create")
@@ -111,11 +221,15 @@ def api_wiki_ingest():
             return jsonify({"error": "Select a model first for agent ingest."}), 400
 
         saved = wiki_engine.save_raw_upload(file.filename, file.read())
-        agent_result = agent.run(
-            "ingest",
-            model,
-            {"raw_path": saved["path"], "sources": [saved["path"]]},
-        )
+        payload = {"raw_path": saved["path"], "sources": [saved["path"]]}
+        if _wants_stream():
+            return _run_agent_streaming("ingest", model, payload, after_ingest=True)
+
+        agent_result = agent.run("ingest", model, payload)
+        state_info = wiki_state.record_ingest_success()
+        maintain_result = None
+        if state_info.get("run_maintain"):
+            maintain_result = agent.run("maintain", model, {})
         return jsonify(
             {
                 "ok": True,
@@ -126,6 +240,15 @@ def api_wiki_ingest():
                 "mode": agent_result.get("mode"),
                 "iterations": agent_result.get("iterations"),
                 "status": wiki_engine.status(),
+                "state": state_info,
+                "maintain": (
+                    {
+                        "summary": maintain_result.get("summary"),
+                        "tool_trace": maintain_result.get("tool_trace"),
+                    }
+                    if maintain_result
+                    else None
+                ),
             }
         )
     except Exception as exc:  # noqa: BLE001
@@ -165,7 +288,17 @@ def api_wiki_compile():
                 }
             )
 
-        agent_result = agent.run("ingest", model, {"sources": sources})
+        agent_payload = {"sources": sources}
+        if _wants_stream():
+            return _run_agent_streaming(
+                "ingest", model, agent_payload, after_ingest=True
+            )
+
+        agent_result = agent.run("ingest", model, agent_payload)
+        state_info = wiki_state.record_ingest_success()
+        maintain_result = None
+        if state_info.get("run_maintain"):
+            maintain_result = agent.run("maintain", model, {})
         return jsonify(
             {
                 "ok": True,
@@ -175,6 +308,15 @@ def api_wiki_compile():
                 "mode": agent_result.get("mode"),
                 "iterations": agent_result.get("iterations"),
                 "status": wiki_engine.status(),
+                "state": state_info,
+                "maintain": (
+                    {
+                        "summary": maintain_result.get("summary"),
+                        "tool_trace": maintain_result.get("tool_trace"),
+                    }
+                    if maintain_result
+                    else None
+                ),
             }
         )
     except Exception as exc:  # noqa: BLE001
@@ -191,6 +333,9 @@ def api_wiki_lint():
         if _classic_mode():
             result = wiki_engine.lint(model)
             return jsonify(result)
+
+        if _wants_stream():
+            return _run_agent_streaming("maintain", model, {})
 
         agent_result = agent.run("maintain", model, {})
         return jsonify(
@@ -223,11 +368,11 @@ def api_chat():
             result = wiki_engine.query(model, question, history)
             return jsonify(result)
 
-        agent_result = agent.run(
-            "ask",
-            model,
-            {"question": question, "history": history},
-        )
+        agent_payload = {"question": question, "history": history}
+        if _wants_stream():
+            return _run_agent_streaming("ask", model, agent_payload)
+
+        agent_result = agent.run("ask", model, agent_payload)
         return jsonify(
             {
                 "ok": True,

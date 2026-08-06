@@ -74,6 +74,10 @@
       <div class="workspace">
         <section class="chat-pane">
           <div id="messages" class="messages" aria-live="polite"></div>
+          <details class="activity-feed" id="activity-feed" open>
+            <summary>Agent activity</summary>
+            <ol id="activity-list" class="activity-list"></ol>
+          </details>
           <form id="chat-form" class="composer">
             <textarea id="prompt" rows="2" placeholder="Ask the wiki a question…" autocomplete="off"></textarea>
             <button type="submit" id="send-btn" class="primary">Send</button>
