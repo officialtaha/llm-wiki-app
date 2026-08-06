@@ -83,12 +83,25 @@ def _parse_react(content: str) -> dict[str, Any]:
     data = extract_json_object(content)
     if "final" in data and data["final"] is not None:
         return {"kind": "final", "final": str(data["final"])}
+    # Common variants from local models
     if "action" in data:
-        args = data.get("args") or {}
-        if not isinstance(args, dict):
-            raise LLMError("ReAct args must be a JSON object")
+        args = data.get("args") if isinstance(data.get("args"), dict) else {}
+        if not args and isinstance(data.get("arguments"), dict):
+            args = data["arguments"]
         return {"kind": "action", "action": str(data["action"]), "args": args}
-    raise LLMError("ReAct JSON must contain 'action' or 'final'")
+    if "name" in data and (
+        isinstance(data.get("args"), dict)
+        or isinstance(data.get("arguments"), dict)
+        or "args" in data
+        or "arguments" in data
+    ):
+        args = data.get("args") if isinstance(data.get("args"), dict) else {}
+        if not args and isinstance(data.get("arguments"), dict):
+            args = data["arguments"]
+        return {"kind": "action", "action": str(data["name"]), "args": args}
+    if "answer" in data and data["answer"] is not None:
+        return {"kind": "final", "final": str(data["answer"])}
+    raise LLMError("ReAct JSON must contain 'action'/'name' or 'final'/'answer'")
 
 
 def _normalize_tool_calls(raw_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -153,14 +166,17 @@ def run(
                 tools=tools,
                 temperature=0.2,
                 max_tokens=4096,
-                timeout=300,
+                timeout=600,
                 retries=1,
             )
         except LLMError as exc:
             # If native tools cause API failure, fall back to ReAct for remaining turns.
             err = str(exc).lower()
             if not native_disabled and tools and (
-                "tool" in err or "400" in err or "unsupported" in err
+                "tool" in err
+                or "400" in err
+                or "unsupported" in err
+                or "empty content" in err
             ):
                 logger.warning("Native tools failed (%s); switching to ReAct JSON", exc)
                 native_disabled = True
@@ -178,7 +194,7 @@ def run(
                     tools=None,
                     temperature=0.2,
                     max_tokens=4096,
-                    timeout=300,
+                    timeout=600,
                     retries=1,
                 )
             else:
@@ -254,7 +270,15 @@ def run(
                     )
                     continue
                 # After retry exhausted: treat as final plain text if it looks like an answer
-                if len(content) > 40 and "{" not in content[:20]:
+                tool_trace.append(
+                    {
+                        "iteration": iteration,
+                        "type": "parse_fallback",
+                        "summary": f"using content as final after malformed ReAct: {parse_exc}",
+                        "content_head": content[:300],
+                    }
+                )
+                if len(content) > 20:
                     final_text = content
                     break
                 raise LLMError(f"Agent produced malformed ReAct JSON: {parse_exc}") from parse_exc
