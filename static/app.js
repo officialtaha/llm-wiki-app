@@ -26,10 +26,26 @@ const appEl = document.querySelector(".app");
 /** @type {{role: string, content: string}[]} */
 let history = [];
 let busy = false;
+/** @type {Record<string, {best_for: string, tool_capable: boolean}>} */
+let modelHints = {};
 
 function setStatus(text, isError = false) {
   statusEl.textContent = text || "";
   statusEl.classList.toggle("error", Boolean(isError));
+}
+
+function currentModelHint() {
+  const id = modelSelect.value;
+  return modelHints[id] || { best_for: "Untested", tool_capable: false };
+}
+
+function confirmAgentModel(eventLabel) {
+  const hint = currentModelHint();
+  if (hint.tool_capable) return true;
+  return window.confirm(
+    `Selected model may fail ${eventLabel} (agent tool workflows).\n\n` +
+      `${hint.best_for}\n\nContinue anyway?`
+  );
 }
 
 function setBusy(state) {
@@ -91,12 +107,18 @@ async function loadModels() {
     const res = await fetch("/api/models");
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Failed to load models");
+    modelHints = data.hints || {};
     modelSelect.innerHTML = '<option value="">Select a model…</option>';
     for (const id of data.models || []) {
       const opt = document.createElement("option");
       opt.value = id;
-      opt.textContent = id;
+      const hint = modelHints[id];
+      opt.textContent = hint && hint.best_for ? `${id} — ${hint.best_for}` : id;
       modelSelect.appendChild(opt);
+    }
+    const preferred = data.default_model || "nousresearch/hermes-4-70b";
+    if (preferred && [...modelSelect.options].some((o) => o.value === preferred)) {
+      modelSelect.value = preferred;
     }
     modelSelect.disabled = false;
     setStatus(`${(data.models || []).length} models available`);
@@ -252,6 +274,7 @@ fileInput.addEventListener("change", async () => {
   const file = fileInput.files && fileInput.files[0];
   fileInput.value = "";
   if (!file) return;
+  if (!confirmAgentModel("ingest")) return;
 
   setBusy(true);
   appendMessage("user", `Attach file: ${file.name}`);
@@ -311,6 +334,7 @@ actionSelect.addEventListener("change", async () => {
   const model = requireModel();
   actionSelect.value = "";
   if (!model) return;
+  if (!confirmAgentModel("maintain")) return;
 
   setBusy(true);
   appendMessage("user", "Lint the wiki");

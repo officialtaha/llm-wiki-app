@@ -19,8 +19,8 @@ def index():
 @app.get("/api/models")
 def api_models():
     try:
-        models = llm_client.list_models()
-        return jsonify({"models": models})
+        payload = llm_client.list_models_with_hints()
+        return jsonify(payload)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"Could not list models: {exc}"}), 502
 

@@ -18,6 +18,7 @@ RAW_DIR = DATA_ROOT / "raw"
 WIKI_DIR = DATA_ROOT / "wiki"
 SCHEMA_PATH = DATA_ROOT / "SCHEMA.md"
 REFERENCE_PATH = DATA_ROOT / "llm-wiki.md"
+SCHEMA_DEFAULT_PATH = APP_ROOT / "schema_default.md"
 
 KARPATHY_URL = (
     "https://gist.githubusercontent.com/karpathy/"
@@ -32,69 +33,19 @@ MAX_TOTAL_QUERY_CONTEXT = 40_000
 MAX_STUB_CHARS = 4_000
 
 
-SCHEMA_TEMPLATE = """# SCHEMA — LLM Wiki Maintainer
+SCHEMA_TEMPLATE = """# SCHEMA — LLM Wiki Agent Constitution (fallback stub)
 
-You are a disciplined wiki maintainer for a personal knowledge base.
-Follow Karpathy's LLM Wiki pattern (see llm-wiki.md reference).
-
-## Layers
-- `raw/` — immutable source files. Never modify them.
-- `wiki/` — markdown pages you create and update.
-- This SCHEMA — rules you must follow.
-
-## Wiki layout
-- `wiki/index.md` — catalog of all pages (link, one-line summary, category).
-- `wiki/log.md` — append-only activity log.
-- `wiki/sources/` — one summary page per ingested source.
-- `wiki/concepts/` — concept pages.
-- `wiki/entities/` — entity / person / project pages.
-- `wiki/syntheses/` — lasting Q&A / synthesis pages filed after good answers.
-- `wiki/gaps/` — documented knowledge gaps when the wiki cannot answer.
-
-## Page conventions
-- Use clear markdown headings.
-- Cross-link with relative markdown links like `[Title](concepts/foo.md)`.
-- Prefer updating existing pages over creating duplicates.
-- When sources disagree, note the contradiction explicitly.
-
-## Operations you support
-### Ingest
-Read a new raw source, then emit JSON file operations that:
-1. Write `wiki/sources/<slug>.md` summarizing the source.
-2. Create/update relevant concept and entity pages.
-3. Rewrite `wiki/index.md` with the full updated catalog.
-4. Append a log entry to `wiki/log.md` with prefix `## [YYYY-MM-DD] ingest | <title>`.
-
-### Query
-Answer only from wiki pages provided. Cite page paths.
-If the wiki cannot support the answer, set knowledge_gap=true and explain the gap.
-Valuable grounded answers should be filed into wiki/syntheses/ so knowledge compounds.
-Gaps should be filed into wiki/gaps/.
-
-### Lint
-Health-check for contradictions, orphans, missing concept pages, stale claims,
-and missing cross-references. Emit optional fix ops for safe corrections.
-
-## File operation response format
-Always reply with a single JSON object (no prose outside JSON):
-
-```json
-{
-  "summary": "short human-readable summary",
-  "answer": "for query only — the markdown answer",
-  "report": "for lint only — findings markdown",
-  "ops": [
-    {"op": "write", "path": "wiki/sources/example.md", "content": "..."},
-    {"op": "append", "path": "wiki/log.md", "content": "..."}
-  ]
-}
-```
-
-Rules for ops:
-- `path` must start with `wiki/` and end with `.md`.
-- Prefer `write` for full page bodies; use `append` only for `wiki/log.md`.
-- Include complete content for rewritten pages (especially index.md).
+**Pinned OKF version:** `0.2`
+**First rule:** Read schema_default.md / SCHEMA.md before doing anything.
 """
+
+
+def _schema_text() -> str:
+    if SCHEMA_DEFAULT_PATH.is_file():
+        return SCHEMA_DEFAULT_PATH.read_text(encoding="utf-8")
+    if SCHEMA_PATH.is_file():
+        return SCHEMA_PATH.read_text(encoding="utf-8")
+    return SCHEMA_TEMPLATE
 
 
 def _now_stamp() -> str:
@@ -134,14 +85,19 @@ def create_wiki() -> dict[str, Any]:
     resp = requests.get(KARPATHY_URL, timeout=60)
     resp.raise_for_status()
     REFERENCE_PATH.write_text(resp.text, encoding="utf-8")
-    SCHEMA_PATH.write_text(SCHEMA_TEMPLATE, encoding="utf-8")
+    SCHEMA_PATH.write_text(_schema_text(), encoding="utf-8")
 
     index = (
+        "---\n"
+        "okf_version: \"0.2\"\n"
+        "---\n\n"
         "# Wiki Index\n\n"
         "Catalog of knowledge-base pages. Updated on every ingest.\n\n"
         "## Sources\n\n_None yet._\n\n"
         "## Concepts\n\n_None yet._\n\n"
-        "## Entities\n\n_None yet._\n"
+        "## Entities\n\n_None yet._\n\n"
+        "## Syntheses\n\n_None yet._\n\n"
+        "## Knowledge gaps\n\n_None yet._\n"
     )
     log = (
         f"# Wiki Log\n\n"

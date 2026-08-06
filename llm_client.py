@@ -38,6 +38,34 @@ class LLMError(RuntimeError):
     pass
 
 
+# Pattern → (best_for label, tool_capable). First match wins (order matters).
+MODEL_HINTS: list[tuple[str, str, bool]] = [
+    ("hermes", "Best for agent tasks — strongest tool calling (recommended)", True),
+    ("llama-3.3", "Reliable all-rounder, good tool calling", True),
+    ("gpt-oss", "Fast, good for quick questions", True),
+    ("qwen3.5-35b", "Good reasoning, decent tool calling", True),
+    ("qwen3.5-9b", "Fastest, chat only — weak with agent tools", False),
+    ("qwen3-4b", "Fastest, chat only — weak with agent tools", False),
+    ("qwen2.5", "Fastest, chat only — weak with agent tools", False),
+    ("quen2.5", "Fastest, chat only — weak with agent tools", False),
+    ("35b", "Good reasoning, decent tool calling", True),  # other large qwen ids
+    ("gemma", "Lightweight, chat only — not recommended for ingest", False),
+]
+
+DEFAULT_MODEL_ID = "nousresearch/hermes-4-70b"
+UNKNOWN_MODEL_HINT = ("Untested", False)
+
+
+def model_hint(model_id: str) -> dict[str, Any]:
+    """Return {best_for, tool_capable} for a model id."""
+    lower = (model_id or "").lower()
+    for pattern, label, capable in MODEL_HINTS:
+        if pattern in lower:
+            return {"best_for": label, "tool_capable": capable}
+    best_for, capable = UNKNOWN_MODEL_HINT
+    return {"best_for": best_for, "tool_capable": capable}
+
+
 def is_chat_model(model: str) -> bool:
     lower = (model or "").lower()
     return bool(model) and "embed" not in lower and "embedding" not in lower
@@ -54,6 +82,24 @@ def list_models(timeout: int = 30) -> list[str]:
             models.append(model_id)
     models.sort()
     return models
+
+
+def list_models_with_hints(timeout: int = 30) -> dict[str, Any]:
+    """Models plus per-id hints and recommended default."""
+    models = list_models(timeout=timeout)
+    hints = {mid: model_hint(mid) for mid in models}
+    default = DEFAULT_MODEL_ID if DEFAULT_MODEL_ID in models else (models[0] if models else "")
+    # Prefer hermes match if exact default missing
+    if default != DEFAULT_MODEL_ID:
+        for mid in models:
+            if "hermes" in mid.lower() and is_chat_model(mid):
+                default = mid
+                break
+    return {
+        "models": models,
+        "hints": hints,
+        "default_model": default,
+    }
 
 
 def chat_completion(

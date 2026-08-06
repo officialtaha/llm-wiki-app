@@ -1,8 +1,6 @@
 .venv/
 __pycache__/
 *.pyc
-data/raw/
-data/wiki/
-data/SCHEMA.md
-data/llm-wiki.md
 .env
+# Knowledge base lives in nested data/ git repo (wiki, raw, SCHEMA).
+data/
