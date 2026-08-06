@@ -386,6 +386,8 @@ def retrieve_relevant_pages(question: str, top_k: int = 6) -> list[dict[str, str
 
 
 def _rebuild_index() -> None:
+    from okf_frontmatter import OKF_VERSION, dump_frontmatter, split_frontmatter
+
     sources: list[str] = []
     concepts: list[str] = []
     entities: list[str] = []
@@ -419,7 +421,7 @@ def _rebuild_index() -> None:
         body = "\n".join(lines) if lines else "_None yet._"
         return f"## {name}\n\n{body}\n"
 
-    content = (
+    body = (
         "# Wiki Index\n\n"
         "Catalog of knowledge-base pages. Updated on attach, compile, and query.\n\n"
         + section("Sources", sources)
@@ -433,8 +435,20 @@ def _rebuild_index() -> None:
         + section("Knowledge gaps", gaps)
     )
     if other:
-        content += "\n" + section("Other", other)
-    (WIKI_DIR / "index.md").write_text(content, encoding="utf-8")
+        body += "\n" + section("Other", other)
+
+    # Preserve existing index.md frontmatter (including okf_version); never wipe blind.
+    index_path = WIKI_DIR / "index.md"
+    preserved: dict[str, Any] = {}
+    if index_path.is_file():
+        existing_meta, _ = split_frontmatter(
+            index_path.read_text(encoding="utf-8", errors="replace")
+        )
+        if isinstance(existing_meta, dict):
+            preserved = dict(existing_meta)
+    if "okf_version" not in preserved:
+        preserved["okf_version"] = OKF_VERSION
+    index_path.write_text(dump_frontmatter(preserved, body), encoding="utf-8")
 
 
 def ingest_fast(filename: str, data: bytes) -> dict[str, Any]:
