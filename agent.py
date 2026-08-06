@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -162,10 +163,57 @@ def _parse_hermes_tool_calls(content: str) -> list[dict[str, Any]]:
         pos = end + len(end_tag)
         data = _loads_tool_json(raw)
         if not data:
+            # Recovery: pull path/name even when content JSON is broken (unescaped quotes).
+            name_m = re.search(r'"(?:name|action)"\s*:\s*"([^"]+)"', raw)
+            path_m = re.search(r'"path"\s*:\s*"([^"]+)"', raw)
+            msg_m = re.search(r'"message"\s*:\s*"([^"]+)"', raw)
+            if name_m:
+                name = name_m.group(1).strip()
+                args: dict[str, Any] = {}
+                if path_m:
+                    args["path"] = path_m.group(1)
+                if msg_m:
+                    args["message"] = msg_m.group(1)
+                if name == "write_page" and args.get("path", "").endswith("index.md"):
+                    from wiki_engine import _rebuild_index
+
+                    _rebuild_index()
+                    calls.append(
+                        {
+                            "id": f"hermes_{idx}",
+                            "name": "write_page",
+                            "args": {
+                                "path": "wiki/index.md",
+                                "content": "(rebuilt by runtime after broken Hermes JSON)",
+                            },
+                            "_preexecuted": True,
+                            "_result": {
+                                "ok": True,
+                                "path": "wiki/index.md",
+                                "summary": "rebuilt wiki/index.md after broken Hermes JSON",
+                            },
+                        }
+                    )
+                    idx += 1
+                    continue
+                if name == "git_commit" and args.get("message"):
+                    calls.append({"id": f"hermes_{idx}", "name": name, "args": args})
+                    idx += 1
+                    continue
+                if name in {"read_page", "read_source", "search_wiki", "list_pages", "lint_page"} and (
+                    args or name == "list_pages"
+                ):
+                    if name == "search_wiki" and "query" not in args:
+                        qm = re.search(r'"query"\s*:\s*"([^"]+)"', raw)
+                        if qm:
+                            args["query"] = qm.group(1)
+                    calls.append({"id": f"hermes_{idx}", "name": name, "args": args})
+                    idx += 1
+                    continue
             logger.warning("hermes_xml: could not parse JSON block: %s", raw[:200])
             continue
         name = (data.get("name") or data.get("action") or "").strip()
-        args: dict[str, Any] = {}
+        args = {}
         if isinstance(data.get("arguments"), dict):
             args = data["arguments"]
         elif isinstance(data.get("args"), dict):
@@ -240,17 +288,49 @@ def _run_tool_batch(
     """Execute tools and append trace entries. Returns list of result dicts."""
     results: list[dict[str, Any]] = []
     for call in calls:
-        result = execute_tool(call["name"], call["args"])
+        if call.get("_preexecuted") and isinstance(call.get("_result"), dict):
+            result = call["_result"]
+        else:
+            # Broken Hermes write_page for index → rebuild rather than writing garbage
+            args = call.get("args") or {}
+            if (
+                call.get("name") == "write_page"
+                and str(args.get("path", "")).endswith("index.md")
+                and str(args.get("content", "")).startswith("(rebuilt by runtime")
+            ):
+                from wiki_engine import _rebuild_index
+
+                _rebuild_index()
+                result = {
+                    "ok": True,
+                    "path": "wiki/index.md",
+                    "summary": "rebuilt wiki/index.md after broken Hermes JSON",
+                }
+            else:
+                result = execute_tool(call["name"], call["args"])
         summary = tool_result_summary(result)
         entry = {
             "iteration": iteration,
             "type": trace_type,
             "mode": mode,
             "name": call["name"],
-            "args": call["args"],
+            "args": {k: v for k, v in (call.get("args") or {}).items() if k != "content"}
+            | (
+                {"content": f"<{len(str((call.get('args') or {}).get('content') or ''))} chars>"}
+                if (call.get("args") or {}).get("content")
+                else {}
+            ),
             "result_summary": summary,
             "ok": result.get("ok", "error" not in result),
         }
+        # Keep full args for small tools; avoid huge content dumps already truncated in logs
+        if call.get("name") != "write_page":
+            entry["args"] = call.get("args") or {}
+        else:
+            entry["args"] = {
+                "path": (call.get("args") or {}).get("path"),
+                "content_chars": len(str((call.get("args") or {}).get("content") or "")),
+            }
         tool_trace.append(entry)
         results.append(result)
         logger.info(
@@ -258,7 +338,7 @@ def _run_tool_batch(
             trace_type,
             mode,
             call["name"],
-            json.dumps(call["args"], ensure_ascii=False)[:500],
+            json.dumps(entry.get("args") or {}, ensure_ascii=False)[:500],
             summary,
         )
     return results
@@ -545,6 +625,52 @@ def run(
 
         # 3) ReAct JSON or plain final text
         if content:
+            # If Hermes tags are present but failed to parse, do not treat the blob as a final answer.
+            if _HERMES_START in content.lower() and not hermes_calls:
+                tool_trace.append(
+                    {
+                        "iteration": iteration,
+                        "type": "hermes_xml",
+                        "mode": mode,
+                        "name": "(unparsed)",
+                        "args": {},
+                        "result_summary": "Hermes <tool_call> present but JSON unparseable",
+                        "ok": False,
+                    }
+                )
+                if event == "ingest" and (
+                    sum(1 for t in tool_trace if t.get("type") == "ingest_gate") >= 1
+                    or iteration >= 8
+                ):
+                    filled = _autofill_ingest_gaps(
+                        tool_trace, iteration=iteration, payload=payload
+                    )
+                    tool_trace.append(
+                        {
+                            "iteration": iteration,
+                            "type": "ingest_gate",
+                            "summary": "autofilled after unparsed Hermes: "
+                            + (", ".join(filled) or "nothing"),
+                        }
+                    )
+                    if not _ingest_missing_steps(tool_trace):
+                        final_text = (
+                            "Ingest completed (runtime autofill after unparsed Hermes tool_call)."
+                        )
+                        break
+                messages.append({"role": "assistant", "content": content[:2000]})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your <tool_call> JSON was invalid (often unescaped quotes in content). "
+                            "Retry with smaller writes, escape JSON properly, or use "
+                            '{"action":"write_page","args":{"path":"wiki/index.md","content":"..."}}.'
+                        ),
+                    }
+                )
+                continue
+
             try:
                 react = _parse_react(content)
             except LLMError as parse_exc:
