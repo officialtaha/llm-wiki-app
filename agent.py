@@ -14,12 +14,17 @@ logger = logging.getLogger(__name__)
 
 MAX_ITERATIONS = 15
 
+_HERMES_START = "<tool_call>"
+_HERMES_END = "</tool_call>"
+
 REACT_SUFFIX = """
 ## Tool-calling mode (ReAct JSON)
 
 When native tool calls are unavailable, reply with ONLY one JSON object:
 - Call a tool: {"action": "<tool_name>", "args": { ... }}
 - Finish: {"final": "<markdown answer or summary for the user>"}
+
+Hermes-style <tool_call>{"name":"...","arguments":{...}}</tool_call> blocks are also accepted.
 
 Allowed tools: list_pages, read_page, write_page, search_wiki, read_source, lint_page, git_commit.
 Do not wrap the JSON in markdown fences. Do not add prose outside the JSON object.
@@ -79,6 +84,52 @@ def _format_event(event: str, payload: dict[str, Any] | None) -> str:
     raise ValueError(f"Unknown agent event: {event!r}")
 
 
+def _parse_hermes_tool_calls(content: str) -> list[dict[str, Any]]:
+    """Extract one or more <tool_call>{...}</tool_call> blocks from model content."""
+    if not content or _HERMES_START not in content.lower():
+        return []
+    calls: list[dict[str, Any]] = []
+    lower = content.lower()
+    pos = 0
+    idx = 0
+    start_tag = _HERMES_START
+    end_tag = _HERMES_END
+    while True:
+        start = lower.find(start_tag, pos)
+        if start == -1:
+            break
+        json_start = start + len(start_tag)
+        end = lower.find(end_tag, json_start)
+        if end == -1:
+            break
+        raw = content[json_start:end].strip()
+        pos = end + len(end_tag)
+        data: dict[str, Any] | None = None
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            try:
+                data = extract_json_object(raw)
+            except LLMError:
+                logger.warning("hermes_xml: could not parse JSON block: %s", raw[:200])
+                continue
+        if not data:
+            continue
+        name = (data.get("name") or data.get("action") or "").strip()
+        args: dict[str, Any] = {}
+        if isinstance(data.get("arguments"), dict):
+            args = data["arguments"]
+        elif isinstance(data.get("args"), dict):
+            args = data["args"]
+        if not name:
+            continue
+        calls.append({"id": f"hermes_{idx}", "name": name, "args": args})
+        idx += 1
+    return calls
+
+
 def _parse_react(content: str) -> dict[str, Any]:
     data = extract_json_object(content)
     if "final" in data and data["final"] is not None:
@@ -131,6 +182,41 @@ def _normalize_tool_calls(raw_calls: list[dict[str, Any]]) -> list[dict[str, Any
     return normalized
 
 
+def _run_tool_batch(
+    calls: list[dict[str, Any]],
+    *,
+    iteration: int,
+    mode: str,
+    trace_type: str,
+    tool_trace: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Execute tools and append trace entries. Returns list of result dicts."""
+    results: list[dict[str, Any]] = []
+    for call in calls:
+        result = execute_tool(call["name"], call["args"])
+        summary = tool_result_summary(result)
+        entry = {
+            "iteration": iteration,
+            "type": trace_type,
+            "mode": mode,
+            "name": call["name"],
+            "args": call["args"],
+            "result_summary": summary,
+            "ok": result.get("ok", "error" not in result),
+        }
+        tool_trace.append(entry)
+        results.append(result)
+        logger.info(
+            "tool_call %s/%s %s args=%s summary=%s",
+            trace_type,
+            mode,
+            call["name"],
+            json.dumps(call["args"], ensure_ascii=False)[:500],
+            summary,
+        )
+    return results
+
+
 def run(
     event: str,
     model: str,
@@ -152,8 +238,9 @@ def run(
     ]
 
     tool_trace: list[dict[str, Any]] = []
-    mode = "native" if prefer_native_tools else "react"
+    # Sticky fallback: once native fails this run, stay on ReAct for all remaining iterations.
     native_disabled = not prefer_native_tools
+    mode = "react" if native_disabled else "native"
     react_retry_used = False
     final_text = ""
 
@@ -170,7 +257,6 @@ def run(
                 retries=1,
             )
         except LLMError as exc:
-            # If native tools cause API failure, fall back to ReAct for remaining turns.
             err = str(exc).lower()
             if not native_disabled and tools and (
                 "tool" in err
@@ -178,14 +264,17 @@ def run(
                 or "unsupported" in err
                 or "empty content" in err
             ):
-                logger.warning("Native tools failed (%s); switching to ReAct JSON", exc)
+                logger.warning(
+                    "Native tools failed (%s); sticky switch to ReAct for rest of run",
+                    exc,
+                )
                 native_disabled = True
                 mode = "react"
                 tool_trace.append(
                     {
                         "iteration": iteration,
                         "type": "mode_switch",
-                        "summary": f"native tools unavailable, switching to ReAct: {exc}",
+                        "summary": f"native tools unavailable, sticky ReAct for rest of run: {exc}",
                     }
                 )
                 turn = chat_completion_turn(
@@ -200,10 +289,16 @@ def run(
             else:
                 raise
 
-        tool_calls = _normalize_tool_calls(turn.get("tool_calls") or [])
         content = (turn.get("content") or "").strip()
+        native_calls = (
+            _normalize_tool_calls(turn.get("tool_calls") or [])
+            if not native_disabled
+            else []
+        )
+        hermes_calls = _parse_hermes_tool_calls(content)
 
-        if tool_calls and not native_disabled:
+        # 1) Native OpenAI tool_calls (only while native still enabled this run)
+        if native_calls:
             mode = "native"
             assistant_msg = turn.get("message") or {
                 "role": "assistant",
@@ -214,25 +309,16 @@ def run(
                 assistant_msg = {"role": "assistant", **assistant_msg}
             messages.append(assistant_msg)
 
-            for call in tool_calls:
-                result = execute_tool(call["name"], call["args"])
-                summary = tool_result_summary(result)
-                entry = {
-                    "iteration": iteration,
-                    "type": "tool_call",
-                    "mode": "native",
-                    "name": call["name"],
-                    "args": call["args"],
-                    "result_summary": summary,
-                    "ok": result.get("ok", "error" not in result),
-                }
-                tool_trace.append(entry)
-                logger.info(
-                    "tool_call native %s args=%s summary=%s",
-                    call["name"],
-                    json.dumps(call["args"], ensure_ascii=False)[:500],
-                    summary,
-                )
+            for call, result in zip(
+                native_calls,
+                _run_tool_batch(
+                    native_calls,
+                    iteration=iteration,
+                    mode="native",
+                    trace_type="tool_call",
+                    tool_trace=tool_trace,
+                ),
+            ):
                 messages.append(
                     {
                         "role": "tool",
@@ -241,9 +327,68 @@ def run(
                         "content": json.dumps(result, ensure_ascii=False)[:12000],
                     }
                 )
+            # Also execute any hermes XML blocks in the same turn
+            if hermes_calls:
+                results = _run_tool_batch(
+                    hermes_calls,
+                    iteration=iteration,
+                    mode=mode,
+                    trace_type="hermes_xml",
+                    tool_trace=tool_trace,
+                )
+                messages.append({"role": "assistant", "content": content})
+                for call, result in zip(hermes_calls, results):
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Tool result for {call['name']}:\n"
+                                f"{json.dumps(result, ensure_ascii=False)[:12000]}"
+                            ),
+                        }
+                    )
             continue
 
-        # No native tool_calls → ReAct JSON or plain final text
+        # 2) Hermes <tool_call> XML (native or ReAct path)
+        if hermes_calls:
+            results = _run_tool_batch(
+                hermes_calls,
+                iteration=iteration,
+                mode=mode,
+                trace_type="hermes_xml",
+                tool_trace=tool_trace,
+            )
+            messages.append({"role": "assistant", "content": content})
+            result_blobs = []
+            for call, result in zip(hermes_calls, results):
+                result_blobs.append(
+                    f"{call['name']}: {json.dumps(result, ensure_ascii=False)[:8000]}"
+                )
+            continue_hint = (
+                "Continue. Prefer native tool_calls if available; otherwise "
+                'reply with ONLY {"action":...} / {"final":...} or more '
+                "<tool_call>...</tool_call> blocks."
+                if not native_disabled
+                else (
+                    "Continue in ReAct mode. Reply with ONLY "
+                    '{"action":...} or {"final":...}, or more '
+                    "<tool_call>...</tool_call> blocks."
+                )
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Tool results:\n"
+                        + "\n".join(result_blobs)
+                        + "\n\n"
+                        + continue_hint
+                    ),
+                }
+            )
+            continue
+
+        # 3) ReAct JSON or plain final text
         if content:
             try:
                 react = _parse_react(content)
@@ -256,7 +401,8 @@ def run(
                             "role": "user",
                             "content": (
                                 "Malformed output. Reply with ONLY one JSON object: "
-                                '{"action":"name","args":{...}} or {"final":"..."}. '
+                                '{"action":"name","args":{...}} or {"final":"..."}, '
+                                "or <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>. "
                                 f"Parse error: {parse_exc}"
                             ),
                         }
@@ -269,7 +415,6 @@ def run(
                         }
                     )
                     continue
-                # After retry exhausted: treat as final plain text if it looks like an answer
                 tool_trace.append(
                     {
                         "iteration": iteration,
@@ -288,37 +433,26 @@ def run(
                 messages.append({"role": "assistant", "content": content})
                 break
 
-            # action
-            mode = "react"
             name = react["action"]
             args = react["args"]
-            result = execute_tool(name, args)
-            summary = tool_result_summary(result)
-            tool_trace.append(
-                {
-                    "iteration": iteration,
-                    "type": "tool_call",
-                    "mode": "react",
-                    "name": name,
-                    "args": args,
-                    "result_summary": summary,
-                    "ok": result.get("ok", "error" not in result),
-                }
+            results = _run_tool_batch(
+                [{"id": "react_0", "name": name, "args": args}],
+                iteration=iteration,
+                mode="react" if native_disabled else mode,
+                trace_type="tool_call",
+                tool_trace=tool_trace,
             )
-            logger.info(
-                "tool_call react %s args=%s summary=%s",
-                name,
-                json.dumps(args, ensure_ascii=False)[:500],
-                summary,
-            )
+            if native_disabled:
+                mode = "react"
             messages.append({"role": "assistant", "content": content})
             messages.append(
                 {
                     "role": "user",
                     "content": (
                         "Tool result for "
-                        f"{name}:\n{json.dumps(result, ensure_ascii=False)[:12000]}\n\n"
-                        "Continue. Reply with ONLY {\"action\":...} or {\"final\":...}."
+                        f"{name}:\n{json.dumps(results[0], ensure_ascii=False)[:12000]}\n\n"
+                        "Continue. Reply with ONLY {\"action\":...} or {\"final\":...} "
+                        "or <tool_call>...</tool_call>."
                     ),
                 }
             )
@@ -332,6 +466,7 @@ def run(
             or f"Stopped after {MAX_ITERATIONS} tool iterations without a final answer."
         )
 
+    hermes_count = sum(1 for t in tool_trace if t.get("type") == "hermes_xml")
     return {
         "ok": True,
         "event": event,
@@ -340,5 +475,8 @@ def run(
         "answer": final_text,
         "summary": final_text,
         "tool_trace": tool_trace,
-        "iterations": len([t for t in tool_trace if t.get("type") == "tool_call"]),
+        "iterations": len(
+            [t for t in tool_trace if t.get("type") in {"tool_call", "hermes_xml"}]
+        ),
+        "hermes_xml_count": hermes_count,
     }
