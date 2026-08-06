@@ -224,6 +224,35 @@ def _run_tool_batch(
     return results
 
 
+def _ingest_missing_steps(tool_trace: list[dict[str, Any]]) -> list[str]:
+    """Return missing required ingest steps for completion gating."""
+    wrote_index = False
+    touched_log = False
+    committed = False
+    for step in tool_trace:
+        if step.get("type") not in {"tool_call", "hermes_xml"}:
+            continue
+        name = step.get("name")
+        path = str((step.get("args") or {}).get("path") or "").replace("\\", "/")
+        if name == "write_page" and path.endswith("index.md") and "wiki" in path:
+            wrote_index = True
+        if name in {"write_page", "append"} and path.endswith("log.md"):
+            touched_log = True
+        if name == "git_commit" and step.get("ok") is not False:
+            # Count both fresh commits and "nothing to commit" after prior success
+            committed = True
+    missing = []
+    if not wrote_index:
+        missing.append('write_page wiki/index.md (keep okf_version: "0.2")')
+    if not touched_log:
+        missing.append("write_page or append wiki/log.md with an ingest entry")
+    if not committed:
+        missing.append(
+            'git_commit with message ingest: <source>, updated N pages, M conflicts flagged'
+        )
+    return missing
+
+
 def run(
     event: str,
     model: str,
@@ -431,11 +460,55 @@ def run(
                     }
                 )
                 if len(content) > 20:
+                    if event == "ingest":
+                        missing = _ingest_missing_steps(tool_trace)
+                        if missing:
+                            messages.append({"role": "assistant", "content": content})
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "Ingest is not complete. Still required:\n- "
+                                        + "\n- ".join(missing)
+                                        + "\nDo those tools now, then {\"final\":...}."
+                                    ),
+                                }
+                            )
+                            tool_trace.append(
+                                {
+                                    "iteration": iteration,
+                                    "type": "ingest_gate",
+                                    "summary": "blocked final; missing: " + ", ".join(missing),
+                                }
+                            )
+                            continue
                     final_text = content
                     break
                 raise LLMError(f"Agent produced malformed ReAct JSON: {parse_exc}") from parse_exc
 
             if react["kind"] == "final":
+                if event == "ingest":
+                    missing = _ingest_missing_steps(tool_trace)
+                    if missing:
+                        messages.append({"role": "assistant", "content": content})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Ingest is not complete. Still required:\n- "
+                                    + "\n- ".join(missing)
+                                    + "\nDo those tools now, then {\"final\":...}."
+                                ),
+                            }
+                        )
+                        tool_trace.append(
+                            {
+                                "iteration": iteration,
+                                "type": "ingest_gate",
+                                "summary": "blocked final; missing: " + ", ".join(missing),
+                            }
+                        )
+                        continue
                 final_text = react["final"]
                 messages.append({"role": "assistant", "content": content})
                 break
