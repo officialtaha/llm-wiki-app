@@ -29,11 +29,31 @@ _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 
 
 def _normalize_wiki_rel(path: str) -> str:
-    cleaned = (path or "").replace("\\", "/").strip().lstrip("/")
+    cleaned = (path or "").replace("\\", "/").strip()
+    # Strip accidental absolute / OS paths models invent (e.g. /Users/.../wiki/index.md)
+    if cleaned.startswith("/"):
+        lower = cleaned.lower()
+        marker = "/wiki/"
+        idx = lower.rfind(marker)
+        if idx != -1:
+            cleaned = "wiki/" + cleaned[idx + len(marker) :]
+        else:
+            cleaned = cleaned.lstrip("/")
     if cleaned.startswith("data/"):
         cleaned = cleaned[len("data/") :]
+    # Drop drive-like or home prefixes that slipped through
+    for junk in ("Users/", "home/", "Documents/"):
+        if junk in cleaned and not cleaned.startswith("wiki/"):
+            # take from last wiki/ if present
+            li = cleaned.replace("\\", "/").rfind("wiki/")
+            if li != -1:
+                cleaned = cleaned[li:]
+            break
     if not cleaned.startswith("wiki/"):
         cleaned = f"wiki/{cleaned}"
+    # Collapse accidental wiki/Users/.../wiki/foo → wiki/foo
+    while "wiki/" in cleaned[5:]:
+        cleaned = "wiki/" + cleaned.rsplit("wiki/", 1)[-1]
     return cleaned
 
 

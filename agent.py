@@ -91,6 +91,54 @@ def _format_event(event: str, payload: dict[str, Any] | None) -> str:
     raise ValueError(f"Unknown agent event: {event!r}")
 
 
+def _loads_tool_json(raw: str) -> dict[str, Any] | None:
+    """Parse tool JSON; tolerate pretty-printing and raw newlines inside strings."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        pass
+    # Escape raw control chars that appear inside JSON string literals.
+    out: list[str] = []
+    in_string = False
+    escape = False
+    for ch in text:
+        if escape:
+            out.append(ch)
+            escape = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            out.append(ch)
+            continue
+        if in_string and ch == "\n":
+            out.append("\\n")
+            continue
+        if in_string and ch == "\r":
+            continue
+        if in_string and ch == "\t":
+            out.append("\\t")
+            continue
+        out.append(ch)
+    repaired = "".join(out)
+    try:
+        data = json.loads(repaired)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        try:
+            data = extract_json_object(repaired)
+            return data if isinstance(data, dict) else None
+        except LLMError:
+            return None
+
+
 def _parse_hermes_tool_calls(content: str) -> list[dict[str, Any]]:
     """Extract one or more <tool_call>{...}</tool_call> blocks from model content."""
     if not content or _HERMES_START not in content.lower():
@@ -111,18 +159,9 @@ def _parse_hermes_tool_calls(content: str) -> list[dict[str, Any]]:
             break
         raw = content[json_start:end].strip()
         pos = end + len(end_tag)
-        data: dict[str, Any] | None = None
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                data = parsed
-        except json.JSONDecodeError:
-            try:
-                data = extract_json_object(raw)
-            except LLMError:
-                logger.warning("hermes_xml: could not parse JSON block: %s", raw[:200])
-                continue
+        data = _loads_tool_json(raw)
         if not data:
+            logger.warning("hermes_xml: could not parse JSON block: %s", raw[:200])
             continue
         name = (data.get("name") or data.get("action") or "").strip()
         args: dict[str, Any] = {}
