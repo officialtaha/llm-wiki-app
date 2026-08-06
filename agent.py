@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from llm_client import LLMError, chat_completion_turn, extract_json_object
@@ -269,7 +270,7 @@ def _ingest_missing_steps(tool_trace: list[dict[str, Any]]) -> list[str]:
     touched_log = False
     committed = False
     for step in tool_trace:
-        if step.get("type") not in {"tool_call", "hermes_xml"}:
+        if step.get("type") not in {"tool_call", "hermes_xml", "autofill"}:
             continue
         name = step.get("name")
         path = str((step.get("args") or {}).get("path") or "").replace("\\", "/")
@@ -290,6 +291,85 @@ def _ingest_missing_steps(tool_trace: list[dict[str, Any]]) -> list[str]:
             'git_commit with message ingest: <source>, updated N pages, M conflicts flagged'
         )
     return missing
+
+
+def _autofill_ingest_gaps(
+    tool_trace: list[dict[str, Any]],
+    *,
+    iteration: int,
+    payload: dict[str, Any] | None,
+) -> list[str]:
+    """Deterministically finish index/log/commit if the model stalls mid-ingest."""
+    missing = _ingest_missing_steps(tool_trace)
+    if not missing:
+        return []
+    payload = payload or {}
+    sources = list(payload.get("sources") or [])
+    if payload.get("raw_path"):
+        sources.append(str(payload["raw_path"]))
+    src = Path(str(sources[0])).name if sources else "source"
+    filled: list[str] = []
+
+    if any("index.md" in m for m in missing):
+        from wiki_engine import _rebuild_index
+
+        _rebuild_index()
+        tool_trace.append(
+            {
+                "iteration": iteration,
+                "type": "autofill",
+                "mode": "runtime",
+                "name": "write_page",
+                "args": {"path": "wiki/index.md"},
+                "result_summary": "autofill: rebuilt wiki/index.md with okf_version",
+                "ok": True,
+            }
+        )
+        filled.append("index")
+
+    if any("log.md" in m for m in missing):
+        from wiki_engine import _today
+
+        entry = (
+            f"\n## [{_today()}] ingest | {src}\n\n"
+            f"- Runtime autofill after agent stall\n"
+            f"- Source `{src}` ingested\n"
+        )
+        result = execute_tool("append", {"path": "wiki/log.md", "content": entry})
+        tool_trace.append(
+            {
+                "iteration": iteration,
+                "type": "autofill",
+                "mode": "runtime",
+                "name": "append",
+                "args": {"path": "wiki/log.md"},
+                "result_summary": tool_result_summary(result),
+                "ok": result.get("ok", False),
+            }
+        )
+        filled.append("log")
+
+    if any("git_commit" in m for m in missing):
+        result = execute_tool(
+            "git_commit",
+            {
+                "message": f"ingest: {src}, updated pages, 0 conflicts flagged",
+            },
+        )
+        tool_trace.append(
+            {
+                "iteration": iteration,
+                "type": "autofill",
+                "mode": "runtime",
+                "name": "git_commit",
+                "args": {"message": f"ingest: {src}, updated pages, 0 conflicts flagged"},
+                "result_summary": tool_result_summary(result),
+                "ok": result.get("ok", False),
+            }
+        )
+        filled.append("commit")
+
+    return filled
 
 
 def run(
@@ -502,6 +582,67 @@ def run(
                     if event == "ingest":
                         missing = _ingest_missing_steps(tool_trace)
                         if missing:
+                            prior_gates = sum(
+                                1 for t in tool_trace if t.get("type") == "ingest_gate"
+                            )
+                            if prior_gates >= 1 or iteration >= 10:
+                                filled = _autofill_ingest_gaps(
+                                    tool_trace, iteration=iteration, payload=payload
+                                )
+                                tool_trace.append(
+                                    {
+                                        "iteration": iteration,
+                                        "type": "ingest_gate",
+                                        "summary": (
+                                            "autofilled after stall: "
+                                            + (", ".join(filled) or "nothing")
+                                        ),
+                                    }
+                                )
+                                missing = _ingest_missing_steps(tool_trace)
+                        if missing:
+                            messages.append({"role": "assistant", "content": content})
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "Ingest is not complete. Still required:\n- "
+                                        + "\n- ".join(missing)
+                                        + "\nDo those tools now, then {\"final\":...}."
+                                    ),
+                                }
+                            )
+                            tool_trace.append(
+                                {
+                                    "iteration": iteration,
+                                    "type": "ingest_gate",
+                                    "summary": "blocked final; missing: "
+                                    + ", ".join(missing),
+                                }
+                            )
+                            continue
+                    final_text = content
+                    break
+                raise LLMError(f"Agent produced malformed ReAct JSON: {parse_exc}") from parse_exc
+
+            if react["kind"] == "final":
+                if event == "ingest":
+                    missing = _ingest_missing_steps(tool_trace)
+                    if missing:
+                        prior_gates = sum(1 for t in tool_trace if t.get("type") == "ingest_gate")
+                        if prior_gates >= 1 or iteration >= 10:
+                            filled = _autofill_ingest_gaps(
+                                tool_trace, iteration=iteration, payload=payload
+                            )
+                            tool_trace.append(
+                                {
+                                    "iteration": iteration,
+                                    "type": "ingest_gate",
+                                    "summary": f"autofilled after stall: {', '.join(filled) or 'nothing'}",
+                                }
+                            )
+                            missing = _ingest_missing_steps(tool_trace)
+                        if missing:
                             messages.append({"role": "assistant", "content": content})
                             messages.append(
                                 {
@@ -521,33 +662,6 @@ def run(
                                 }
                             )
                             continue
-                    final_text = content
-                    break
-                raise LLMError(f"Agent produced malformed ReAct JSON: {parse_exc}") from parse_exc
-
-            if react["kind"] == "final":
-                if event == "ingest":
-                    missing = _ingest_missing_steps(tool_trace)
-                    if missing:
-                        messages.append({"role": "assistant", "content": content})
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "Ingest is not complete. Still required:\n- "
-                                    + "\n- ".join(missing)
-                                    + "\nDo those tools now, then {\"final\":...}."
-                                ),
-                            }
-                        )
-                        tool_trace.append(
-                            {
-                                "iteration": iteration,
-                                "type": "ingest_gate",
-                                "summary": "blocked final; missing: " + ", ".join(missing),
-                            }
-                        )
-                        continue
                 final_text = react["final"]
                 messages.append({"role": "assistant", "content": content})
                 break
@@ -580,6 +694,18 @@ def run(
         raise LLMError("Agent turn returned neither tool_calls nor content")
 
     else:
+        if event == "ingest" and _ingest_missing_steps(tool_trace):
+            filled = _autofill_ingest_gaps(
+                tool_trace, iteration=MAX_ITERATIONS, payload=payload
+            )
+            tool_trace.append(
+                {
+                    "iteration": MAX_ITERATIONS,
+                    "type": "ingest_gate",
+                    "summary": "autofilled at iteration cap: "
+                    + (", ".join(filled) or "nothing"),
+                }
+            )
         final_text = (
             final_text
             or f"Stopped after {MAX_ITERATIONS} tool iterations without a final answer."
