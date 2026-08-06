@@ -104,13 +104,41 @@ def list_models_with_hints(timeout: int = 30) -> dict[str, Any]:
 
 def chat_completion(
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     temperature: float = 0.3,
     timeout: int = DEFAULT_TIMEOUT,
     max_tokens: int | None = 2048,
     retries: int = 1,
 ) -> str:
+    """Classic helper: return assistant text content only."""
+    turn = chat_completion_turn(
+        model,
+        messages,
+        temperature=temperature,
+        timeout=timeout,
+        max_tokens=max_tokens,
+        retries=retries,
+        tools=None,
+    )
+    content = (turn.get("content") or "").strip()
+    if not content:
+        raise LLMError("LLM returned empty content")
+    return content
+
+
+def chat_completion_turn(
+    model: str,
+    messages: list[dict[str, Any]],
+    *,
+    temperature: float = 0.3,
+    timeout: int = DEFAULT_TIMEOUT,
+    max_tokens: int | None = 2048,
+    retries: int = 1,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+) -> dict[str, Any]:
+    """One chat turn. Returns content and/or tool_calls from the assistant message."""
     if not is_chat_model(model):
         raise LLMError(
             f"`{model}` is not a chat model. Pick something like qwen/qwen3.5-9b "
@@ -124,22 +152,24 @@ def chat_completion(
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = tool_choice or "auto"
 
-    # #region agent log
-    prompt_chars = sum(len(m.get("content") or "") for m in messages)
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
     _dbg(
         "A",
-        "llm_client.py:chat_completion:entry",
-        "chat_completion start",
+        "llm_client.py:chat_completion_turn:entry",
+        "chat_completion_turn start",
         {
             "model": model,
             "timeout": timeout,
             "max_tokens": max_tokens,
             "retries": retries,
             "prompt_chars": prompt_chars,
+            "tools": len(tools or []),
         },
     )
-    # #endregion
 
     last_error: Exception | None = None
     attempts = max(1, retries + 1)
@@ -153,10 +183,9 @@ def chat_completion(
             )
             elapsed_ms = int((time.time() - t0) * 1000)
             if not resp.ok:
-                # #region agent log
                 _dbg(
                     "A",
-                    "llm_client.py:chat_completion:http_error",
+                    "llm_client.py:chat_completion_turn:http_error",
                     "non-OK LLM response",
                     {
                         "model": model,
@@ -166,7 +195,6 @@ def chat_completion(
                         "elapsed_ms": elapsed_ms,
                     },
                 )
-                # #endregion
                 raise LLMError(f"LLM API {resp.status_code}: {resp.text[:800]}")
             data = resp.json()
             choices = data.get("choices") or []
@@ -174,36 +202,38 @@ def chat_completion(
                 raise LLMError("LLM returned no choices")
             message = choices[0].get("message") or {}
             content = message.get("content") or choices[0].get("text") or ""
-            # Some models (e.g. qwen thinking) put text in reasoning_content
             if not str(content).strip():
                 content = message.get("reasoning_content") or ""
-            if not str(content).strip():
-                raise LLMError("LLM returned empty content")
-            # #region agent log
+            tool_calls = message.get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                tool_calls = []
+            if not str(content).strip() and not tool_calls:
+                raise LLMError("LLM returned empty content and no tool_calls")
             _dbg(
                 "B",
-                "llm_client.py:chat_completion:success",
+                "llm_client.py:chat_completion_turn:success",
                 "LLM response OK",
                 {
                     "model": model,
                     "attempt": attempt,
                     "elapsed_ms": elapsed_ms,
-                    "content_chars": len(content),
-                    "content_head": content[:200],
-                    "had_reasoning_fallback": not bool(
-                        (message.get("content") or choices[0].get("text") or "").strip()
-                    ),
+                    "content_chars": len(str(content)),
+                    "tool_calls": len(tool_calls),
+                    "finish_reason": choices[0].get("finish_reason"),
                 },
             )
-            # #endregion
-            return content
+            return {
+                "content": str(content) if content is not None else "",
+                "tool_calls": tool_calls,
+                "finish_reason": choices[0].get("finish_reason"),
+                "message": message,
+            }
         except requests.Timeout as exc:
             elapsed_ms = int((time.time() - t0) * 1000)
             last_error = exc
-            # #region agent log
             _dbg(
                 "B",
-                "llm_client.py:chat_completion:timeout",
+                "llm_client.py:chat_completion_turn:timeout",
                 "LLM read/connect timeout",
                 {
                     "model": model,
@@ -213,16 +243,14 @@ def chat_completion(
                     "error": str(exc),
                 },
             )
-            # #endregion
             if attempt + 1 >= attempts:
                 break
         except requests.ConnectionError as exc:
             elapsed_ms = int((time.time() - t0) * 1000)
             last_error = exc
-            # #region agent log
             _dbg(
                 "E",
-                "llm_client.py:chat_completion:conn_error",
+                "llm_client.py:chat_completion_turn:conn_error",
                 "LLM connection error",
                 {
                     "model": model,
@@ -231,7 +259,6 @@ def chat_completion(
                     "error": str(exc),
                 },
             )
-            # #endregion
             if attempt + 1 >= attempts:
                 break
         except LLMError as exc:

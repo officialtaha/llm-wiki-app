@@ -48,6 +48,32 @@ function confirmAgentModel(eventLabel) {
   );
 }
 
+function formatToolTrace(trace) {
+  if (!trace || !trace.length) return "";
+  const lines = ["", "### Tool trace", ""];
+  for (const step of trace) {
+    if (step.type === "tool_call") {
+      const args = JSON.stringify(step.args || {});
+      lines.push(
+        `- **[${step.iteration}] ${step.name}** (${step.mode || "?"}): \`${args.slice(0, 200)}\` → ${step.result_summary || ""}`
+      );
+    } else {
+      lines.push(`- **[${step.iteration || "-"}] ${step.type}**: ${step.summary || ""}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function appendAgentResult(data, fallback) {
+  const body = (data.answer || data.summary || data.report || fallback || "Done") + formatToolTrace(data.tool_trace);
+  appendMessage("assistant", body, {
+    html: true,
+    citations: data.citations || null,
+    knowledgeGap: Boolean(data.knowledge_gap),
+    savedToWiki: data.saved_to_wiki || null,
+  });
+}
+
 function setBusy(state) {
   busy = state;
   sendBtn.disabled = state;
@@ -275,19 +301,22 @@ fileInput.addEventListener("change", async () => {
   fileInput.value = "";
   if (!file) return;
   if (!confirmAgentModel("ingest")) return;
+  const model = requireModel();
+  if (!model) return;
 
   setBusy(true);
   appendMessage("user", `Attach file: ${file.name}`);
-  setStatus("Saving file…");
+  setStatus("Agent ingest running…");
   try {
     const body = new FormData();
     body.append("file", file);
+    body.append("model", model);
     const res = await fetch("/api/wiki/ingest", { method: "POST", body });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Attach failed");
-    appendMessage("assistant", data.summary || "Attached.", { html: true });
+    appendAgentResult(data, "Ingest complete.");
     await refreshWikiLists();
-    setStatus("Attached — click Compile into wiki when ready");
+    setStatus(`Ingest finished (${data.iterations || 0} tool calls, mode=${data.mode || "?"})`);
   } catch (err) {
     appendMessage("error", err.message || String(err));
     setStatus("Attach failed", true);
@@ -297,11 +326,12 @@ fileInput.addEventListener("change", async () => {
 });
 
 compileWikiBtn.addEventListener("click", async () => {
-  // Model optional: structure-from-raw works without LLM; model only polishes entities
-  const model = modelSelect.value || null;
+  const model = requireModel();
+  if (!model) return;
+  if (!confirmAgentModel("ingest")) return;
   setBusy(true);
-  appendMessage("user", "Compile sources into wiki (structure-from-raw)");
-  setStatus("Compiling wiki from raw sources…");
+  appendMessage("user", "Compile / agent-ingest pending sources");
+  setStatus("Agent ingest for pending sources…");
   try {
     const res = await fetch("/api/wiki/compile", {
       method: "POST",
@@ -310,7 +340,7 @@ compileWikiBtn.addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Compile failed");
-    let detail = data.summary || "Compile complete";
+    let detail = data.summary || data.answer || "Compile complete";
     if (data.compiled && data.compiled.length) {
       detail +=
         "\n\n" +
@@ -318,7 +348,7 @@ compileWikiBtn.addEventListener("click", async () => {
           .map((c) => `**${c.source}** (${c.mode || "compiled"}): ${c.summary || "done"}`)
           .join("\n\n");
     }
-    appendMessage("assistant", detail, { html: true });
+    appendAgentResult({ ...data, answer: detail }, "Compile complete");
     await refreshWikiLists();
     setStatus("Compile finished");
   } catch (err) {
@@ -337,8 +367,8 @@ actionSelect.addEventListener("change", async () => {
   if (!confirmAgentModel("maintain")) return;
 
   setBusy(true);
-  appendMessage("user", "Lint the wiki");
-  setStatus("Linting wiki…");
+  appendMessage("user", "Maintain / lint the wiki");
+  setStatus("Agent maintain running…");
   try {
     const res = await fetch("/api/wiki/lint", {
       method: "POST",
@@ -347,13 +377,13 @@ actionSelect.addEventListener("change", async () => {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Lint failed");
-    const detail = [data.report || data.summary || "Lint complete"];
+    let detail = data.report || data.summary || "Lint complete";
     if (data.applied && data.applied.length) {
-      detail.push("", "**Fixes applied:**", ...data.applied.map((x) => `- ${x}`));
+      detail += "\n\n**Fixes applied:**\n" + data.applied.map((x) => `- ${x}`).join("\n");
     }
-    appendMessage("assistant", detail.join("\n"), { html: true });
+    appendAgentResult({ ...data, answer: detail }, "Maintain complete");
     await refreshWikiLists();
-    setStatus("Lint complete");
+    setStatus("Maintain complete");
   } catch (err) {
     appendMessage("error", err.message || String(err));
     setStatus("Lint failed", true);
@@ -373,7 +403,7 @@ form.addEventListener("submit", async (event) => {
   appendMessage("user", question);
   history.push({ role: "user", content: question });
   setBusy(true);
-  setStatus("Thinking with wiki context…");
+  setStatus("Agent ask running…");
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -382,21 +412,15 @@ form.addEventListener("submit", async (event) => {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Chat failed");
-    const answer = data.answer || "(empty answer)";
-    appendMessage("assistant", answer, {
-      html: true,
-      citations: data.citations || [],
-      knowledgeGap: Boolean(data.knowledge_gap),
-      savedToWiki: data.saved_to_wiki || null,
-    });
-    history.push({ role: "assistant", content: answer });
+    appendAgentResult(data, "(empty answer)");
+    history.push({ role: "assistant", content: data.answer || data.summary || "" });
     await refreshWikiLists();
     if (data.knowledge_gap) {
       setStatus("Knowledge gap logged to wiki/gaps/");
     } else if (data.saved_to_wiki) {
       setStatus(`Answer saved to ${data.saved_to_wiki}`);
     } else {
-      setStatus("Ready");
+      setStatus(`Ready (${data.iterations || 0} tool calls, mode=${data.mode || "?"})`);
     }
   } catch (err) {
     history.pop();

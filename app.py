@@ -1,14 +1,21 @@
-"""Flask knowledge-base chat app backed by hiperc2 + LLM wiki."""
+"""Flask knowledge-base chat app backed by hiperc2 + LLM wiki agent."""
 
 from __future__ import annotations
 
+import os
+
 from flask import Flask, jsonify, render_template, request
 
+import agent
 import llm_client
 import wiki_engine
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
+
+
+def _classic_mode() -> bool:
+    return os.environ.get("WIKI_CLASSIC_MODE", "").strip() in {"1", "true", "yes", "on"}
 
 
 @app.get("/")
@@ -94,12 +101,35 @@ def api_wiki_ingest():
     file = request.files.get("file")
     if not file or not file.filename:
         return jsonify({"error": "Attach a .txt, .md, or .pdf file."}), 400
+    model = (request.form.get("model") or "").strip()
     try:
-        data = file.read()
-        result = wiki_engine.ingest_fast(file.filename, data)
-        return jsonify(result)
+        if _classic_mode():
+            result = wiki_engine.ingest_fast(file.filename, file.read())
+            return jsonify(result)
+
+        if not model:
+            return jsonify({"error": "Select a model first for agent ingest."}), 400
+
+        saved = wiki_engine.save_raw_upload(file.filename, file.read())
+        agent_result = agent.run(
+            "ingest",
+            model,
+            {"raw_path": saved["path"], "sources": [saved["path"]]},
+        )
+        return jsonify(
+            {
+                "ok": True,
+                "saved": saved,
+                "summary": agent_result.get("summary") or agent_result.get("answer"),
+                "answer": agent_result.get("answer"),
+                "tool_trace": agent_result.get("tool_trace") or [],
+                "mode": agent_result.get("mode"),
+                "iterations": agent_result.get("iterations"),
+                "status": wiki_engine.status(),
+            }
+        )
     except Exception as exc:  # noqa: BLE001
-        return jsonify({"error": f"Attach failed: {exc}"}), 500
+        return jsonify({"error": f"Ingest failed: {exc}"}), 500
 
 
 @app.post("/api/wiki/compile")
@@ -107,8 +137,46 @@ def api_wiki_compile():
     payload = request.get_json(silent=True) or {}
     model = (payload.get("model") or "").strip() or None
     try:
-        result = wiki_engine.compile_pending(model)
-        return jsonify(result)
+        if _classic_mode():
+            result = wiki_engine.compile_pending(model)
+            return jsonify(result)
+
+        if not model:
+            return jsonify({"error": "Select a model first for agent compile/ingest."}), 400
+
+        pending = wiki_engine.list_pending_sources()
+        sources: list[str] = []
+        if pending:
+            for item in pending:
+                raw_name = item.get("raw") or ""
+                if raw_name:
+                    sources.append(f"raw/{raw_name}")
+        else:
+            for src in wiki_engine.list_sources():
+                sources.append(f"raw/{src['name']}")
+
+        if not sources:
+            return jsonify(
+                {
+                    "ok": True,
+                    "summary": "No raw sources to ingest.",
+                    "tool_trace": [],
+                    "status": wiki_engine.status(),
+                }
+            )
+
+        agent_result = agent.run("ingest", model, {"sources": sources})
+        return jsonify(
+            {
+                "ok": True,
+                "summary": agent_result.get("summary") or agent_result.get("answer"),
+                "answer": agent_result.get("answer"),
+                "tool_trace": agent_result.get("tool_trace") or [],
+                "mode": agent_result.get("mode"),
+                "iterations": agent_result.get("iterations"),
+                "status": wiki_engine.status(),
+            }
+        )
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"Compile failed: {exc}"}), 500
 
@@ -120,10 +188,24 @@ def api_wiki_lint():
     if not model:
         return jsonify({"error": "Select a model first."}), 400
     try:
-        result = wiki_engine.lint(model)
-        return jsonify(result)
+        if _classic_mode():
+            result = wiki_engine.lint(model)
+            return jsonify(result)
+
+        agent_result = agent.run("maintain", model, {})
+        return jsonify(
+            {
+                "ok": True,
+                "report": agent_result.get("answer"),
+                "summary": agent_result.get("summary") or agent_result.get("answer"),
+                "tool_trace": agent_result.get("tool_trace") or [],
+                "mode": agent_result.get("mode"),
+                "iterations": agent_result.get("iterations"),
+                "status": wiki_engine.status(),
+            }
+        )
     except Exception as exc:  # noqa: BLE001
-        return jsonify({"error": f"Lint failed: {exc}"}), 500
+        return jsonify({"error": f"Lint/maintain failed: {exc}"}), 500
 
 
 @app.post("/api/chat")
@@ -137,8 +219,28 @@ def api_chat():
     if not question:
         return jsonify({"error": "Enter a question."}), 400
     try:
-        result = wiki_engine.query(model, question, history)
-        return jsonify(result)
+        if _classic_mode():
+            result = wiki_engine.query(model, question, history)
+            return jsonify(result)
+
+        agent_result = agent.run(
+            "ask",
+            model,
+            {"question": question, "history": history},
+        )
+        return jsonify(
+            {
+                "ok": True,
+                "answer": agent_result.get("answer"),
+                "summary": agent_result.get("summary"),
+                "tool_trace": agent_result.get("tool_trace") or [],
+                "mode": agent_result.get("mode"),
+                "iterations": agent_result.get("iterations"),
+                "knowledge_gap": False,
+                "citations": [],
+                "status": wiki_engine.status(),
+            }
+        )
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"Chat failed: {exc}"}), 500
 

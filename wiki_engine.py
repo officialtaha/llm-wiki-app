@@ -451,6 +451,33 @@ def _rebuild_index() -> None:
     index_path.write_text(dump_frontmatter(preserved, body), encoding="utf-8")
 
 
+def save_raw_upload(filename: str, data: bytes) -> dict[str, Any]:
+    """Thin ingest helper: write immutable raw/ only (no wiki writes)."""
+    if not wiki_exists():
+        raise RuntimeError("Wiki does not exist. Create it first.")
+    if not filename or not str(filename).strip():
+        raise ValueError("Missing filename")
+
+    text = extract_text_from_upload(filename, data)
+    if len(text) > MAX_SOURCE_CHARS:
+        text = text[:MAX_SOURCE_CHARS] + "\n\n[TRUNCATED]"
+
+    dest = _unique_raw_path(filename)
+    suffix = Path(dest.name).suffix.lower()
+    if suffix in {".txt", ".md", ".markdown"}:
+        dest.write_text(text, encoding="utf-8")
+    else:
+        dest.write_bytes(data)
+
+    return {
+        "ok": True,
+        "raw": dest.name,
+        "path": f"raw/{dest.name}",
+        "chars": len(text),
+        "summary": f"Saved raw/{dest.name} ({len(text)} chars). Agent ingest next.",
+    }
+
+
 def ingest_fast(filename: str, data: bytes) -> dict[str, Any]:
     """Save source + stub wiki page locally (no LLM). Seconds-fast."""
     if not wiki_exists():
