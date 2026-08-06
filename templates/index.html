@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>LLM Wiki</title>
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Sora:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -11,14 +12,21 @@
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
-  <div class="app">
+  <div class="app" id="app">
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-brand">
         <span class="logo" aria-hidden="true"></span>
         <div>
           <strong>LLM Wiki</strong>
-          <span class="muted">Knowledge base chat</span>
+          <span class="muted">Agent-managed knowledge base</span>
         </div>
+      </div>
+
+      <div class="wiki-status" id="wiki-status">
+        <span class="status-chip" id="status-chip">No wiki</span>
+        <button type="button" id="create-wiki" class="primary compact">Create Wiki</button>
       </div>
 
       <section class="side-block">
@@ -38,48 +46,64 @@
 
     <div class="main">
       <header class="topbar">
-        <button type="button" class="ghost icon-btn" id="toggle-sidebar" title="Toggle sidebar">☰</button>
+        <div class="topbar-left">
+          <button type="button" class="ghost icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
 
-        <label class="field">
-          <span>Model</span>
-          <select id="model-select" disabled>
-            <option value="">Loading…</option>
-          </select>
-        </label>
+          <label class="field">
+            <span>Model</span>
+            <select id="model-select" disabled>
+              <option value="">Loading…</option>
+            </select>
+          </label>
 
-        <button type="button" id="create-wiki" class="primary">Create Wiki</button>
+          <label class="field" title="How the agent calls tools">
+            <span>Tool mode</span>
+            <select id="tool-mode-select">
+              <option value="auto" selected>Auto (native → ReAct)</option>
+              <option value="native">Native only</option>
+              <option value="react">ReAct only</option>
+            </select>
+          </label>
+        </div>
 
-        <label class="field">
-          <span>Action</span>
-          <select id="action-select">
-            <option value="">Chat</option>
-            <option value="lint">Lint wiki</option>
-          </select>
-        </label>
+        <div class="topbar-actions">
+          <label class="attach" title="Upload a source; the agent ingests it into the wiki">
+            <input type="file" id="file-input" accept=".txt,.md,.markdown,.pdf,text/plain,text/markdown,application/pdf" hidden />
+            <span class="attach-btn">Add source</span>
+          </label>
 
-        <label class="attach">
-          <input type="file" id="file-input" accept=".txt,.md,.markdown,.pdf,text/plain,text/markdown,application/pdf" hidden />
-          <span class="attach-btn">Attach file</span>
-        </label>
-
-        <button type="button" id="compile-wiki" class="primary" title="Build wiki pages from raw sources (Karpathy structure-from-raw; optional LLM entity polish)">
-          Compile into wiki
-        </button>
-
-        <button type="button" id="clean-wiki" class="danger" title="Delete all sources and wiki pages">
-          Clean knowledge base
-        </button>
+          <div class="more-wrap" id="more-wrap">
+            <button type="button" class="ghost" id="more-btn" aria-haspopup="menu" aria-expanded="false">More</button>
+            <div class="more-menu" id="more-menu" role="menu" hidden>
+              <button type="button" role="menuitem" id="maintain-wiki" title="Run agent maintain / lint pass">Maintain wiki</button>
+              <button type="button" role="menuitem" id="retry-ingest" title="Re-run agent ingest on pending or existing raw sources">Retry pending ingest</button>
+              <button type="button" role="menuitem" id="clean-wiki" class="danger-item">Clean knowledge base</button>
+            </div>
+          </div>
+        </div>
       </header>
 
       <div class="workspace">
         <section class="chat-pane">
-          <div id="messages" class="messages" aria-live="polite"></div>
-          <details class="activity-feed" id="activity-feed" open>
+          <div id="messages" class="messages" aria-live="polite">
+            <div class="empty-state" id="empty-state">
+              <h2>Your wiki, ready to grow</h2>
+              <p>An agent maintains this knowledge base. Add a source and it ingests into wiki pages; ask questions and it answers with citations.</p>
+              <ol>
+                <li><strong>Create</strong> a wiki</li>
+                <li><strong>Add source</strong> — agent ingests automatically</li>
+                <li><strong>Ask</strong> — agent answers from the wiki</li>
+              </ol>
+            </div>
+          </div>
+
+          <details class="activity-feed" id="activity-feed">
             <summary>Agent activity</summary>
             <ol id="activity-list" class="activity-list"></ol>
           </details>
+
           <form id="chat-form" class="composer">
-            <textarea id="prompt" rows="2" placeholder="Ask the wiki a question…" autocomplete="off"></textarea>
+            <textarea id="prompt" rows="2" placeholder="Ask the agent about your wiki…" autocomplete="off"></textarea>
             <button type="submit" id="send-btn" class="primary">Send</button>
           </form>
           <p id="status" class="status" role="status"></p>

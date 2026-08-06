@@ -35,6 +35,22 @@ def _wants_stream() -> bool:
     return (request.form.get("stream") or "").strip() in {"1", "true", "yes"}
 
 
+def _tool_mode_from_request(payload: dict[str, Any] | None = None) -> str:
+    """UI/API tool mode: auto | native | react."""
+    mode = ""
+    if payload is not None:
+        mode = str(payload.get("tool_mode") or "")
+    elif request.is_json:
+        body = request.get_json(silent=True) or {}
+        mode = str(body.get("tool_mode") or "")
+    if not mode:
+        mode = str(request.form.get("tool_mode") or request.args.get("tool_mode") or "")
+    mode = mode.strip().lower()
+    if mode not in {"auto", "native", "react"}:
+        return "auto"
+    return mode
+
+
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -45,6 +61,7 @@ def _run_agent_streaming(
     payload: dict[str, Any],
     *,
     after_ingest: bool = False,
+    tool_mode: str = "auto",
 ) -> Response:
     q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
 
@@ -53,7 +70,9 @@ def _run_agent_streaming(
 
     def worker() -> None:
         try:
-            result = agent.run(event, model, payload, on_event=on_event)
+            result = agent.run(
+                event, model, payload, tool_mode=tool_mode, on_event=on_event
+            )
             maintain_result = None
             state_info = None
             if after_ingest and event == "ingest":
@@ -72,7 +91,11 @@ def _run_agent_streaming(
                         )
                     )
                     maintain_result = agent.run(
-                        "maintain", model, {}, on_event=on_event
+                        "maintain",
+                        model,
+                        {},
+                        tool_mode=tool_mode,
+                        on_event=on_event,
                     )
             q.put(
                 (
@@ -84,6 +107,7 @@ def _run_agent_streaming(
                         "summary": result.get("summary") or result.get("answer"),
                         "tool_trace": result.get("tool_trace") or [],
                         "mode": result.get("mode"),
+                        "tool_mode": result.get("tool_mode") or tool_mode,
                         "iterations": result.get("iterations"),
                         "hermes_xml_count": result.get("hermes_xml_count"),
                         "status": wiki_engine.status(),
@@ -222,14 +246,19 @@ def api_wiki_ingest():
 
         saved = wiki_engine.save_raw_upload(file.filename, file.read())
         payload = {"raw_path": saved["path"], "sources": [saved["path"]]}
+        tool_mode = _tool_mode_from_request()
         if _wants_stream():
-            return _run_agent_streaming("ingest", model, payload, after_ingest=True)
+            return _run_agent_streaming(
+                "ingest", model, payload, after_ingest=True, tool_mode=tool_mode
+            )
 
-        agent_result = agent.run("ingest", model, payload)
+        agent_result = agent.run("ingest", model, payload, tool_mode=tool_mode)
         state_info = wiki_state.record_ingest_success()
         maintain_result = None
         if state_info.get("run_maintain"):
-            maintain_result = agent.run("maintain", model, {})
+            maintain_result = agent.run(
+                "maintain", model, {}, tool_mode=tool_mode
+            )
         return jsonify(
             {
                 "ok": True,
@@ -238,6 +267,7 @@ def api_wiki_ingest():
                 "answer": agent_result.get("answer"),
                 "tool_trace": agent_result.get("tool_trace") or [],
                 "mode": agent_result.get("mode"),
+                "tool_mode": agent_result.get("tool_mode") or tool_mode,
                 "iterations": agent_result.get("iterations"),
                 "status": wiki_engine.status(),
                 "state": state_info,
@@ -289,16 +319,25 @@ def api_wiki_compile():
             )
 
         agent_payload = {"sources": sources}
+        tool_mode = _tool_mode_from_request(payload)
         if _wants_stream():
             return _run_agent_streaming(
-                "ingest", model, agent_payload, after_ingest=True
+                "ingest",
+                model,
+                agent_payload,
+                after_ingest=True,
+                tool_mode=tool_mode,
             )
 
-        agent_result = agent.run("ingest", model, agent_payload)
+        agent_result = agent.run(
+            "ingest", model, agent_payload, tool_mode=tool_mode
+        )
         state_info = wiki_state.record_ingest_success()
         maintain_result = None
         if state_info.get("run_maintain"):
-            maintain_result = agent.run("maintain", model, {})
+            maintain_result = agent.run(
+                "maintain", model, {}, tool_mode=tool_mode
+            )
         return jsonify(
             {
                 "ok": True,
@@ -306,6 +345,7 @@ def api_wiki_compile():
                 "answer": agent_result.get("answer"),
                 "tool_trace": agent_result.get("tool_trace") or [],
                 "mode": agent_result.get("mode"),
+                "tool_mode": agent_result.get("tool_mode") or tool_mode,
                 "iterations": agent_result.get("iterations"),
                 "status": wiki_engine.status(),
                 "state": state_info,
@@ -334,10 +374,13 @@ def api_wiki_lint():
             result = wiki_engine.lint(model)
             return jsonify(result)
 
+        tool_mode = _tool_mode_from_request(payload)
         if _wants_stream():
-            return _run_agent_streaming("maintain", model, {})
+            return _run_agent_streaming(
+                "maintain", model, {}, tool_mode=tool_mode
+            )
 
-        agent_result = agent.run("maintain", model, {})
+        agent_result = agent.run("maintain", model, {}, tool_mode=tool_mode)
         return jsonify(
             {
                 "ok": True,
@@ -345,6 +388,7 @@ def api_wiki_lint():
                 "summary": agent_result.get("summary") or agent_result.get("answer"),
                 "tool_trace": agent_result.get("tool_trace") or [],
                 "mode": agent_result.get("mode"),
+                "tool_mode": agent_result.get("tool_mode") or tool_mode,
                 "iterations": agent_result.get("iterations"),
                 "status": wiki_engine.status(),
             }
@@ -369,10 +413,15 @@ def api_chat():
             return jsonify(result)
 
         agent_payload = {"question": question, "history": history}
+        tool_mode = _tool_mode_from_request(payload)
         if _wants_stream():
-            return _run_agent_streaming("ask", model, agent_payload)
+            return _run_agent_streaming(
+                "ask", model, agent_payload, tool_mode=tool_mode
+            )
 
-        agent_result = agent.run("ask", model, agent_payload)
+        agent_result = agent.run(
+            "ask", model, agent_payload, tool_mode=tool_mode
+        )
         return jsonify(
             {
                 "ok": True,
@@ -380,6 +429,7 @@ def api_chat():
                 "summary": agent_result.get("summary"),
                 "tool_trace": agent_result.get("tool_trace") or [],
                 "mode": agent_result.get("mode"),
+                "tool_mode": agent_result.get("tool_mode") or tool_mode,
                 "iterations": agent_result.get("iterations"),
                 "knowledge_gap": False,
                 "citations": [],

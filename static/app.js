@@ -1,10 +1,12 @@
 const modelSelect = document.getElementById("model-select");
+const toolModeSelect = document.getElementById("tool-mode-select");
 const createWikiBtn = document.getElementById("create-wiki");
 const cleanWikiBtn = document.getElementById("clean-wiki");
-const compileWikiBtn = document.getElementById("compile-wiki");
-const actionSelect = document.getElementById("action-select");
+const retryIngestBtn = document.getElementById("retry-ingest");
+const maintainWikiBtn = document.getElementById("maintain-wiki");
 const fileInput = document.getElementById("file-input");
 const messagesEl = document.getElementById("messages");
+const emptyState = document.getElementById("empty-state");
 const form = document.getElementById("chat-form");
 const promptEl = document.getElementById("prompt");
 const sendBtn = document.getElementById("send-btn");
@@ -14,24 +16,59 @@ const pagesList = document.getElementById("pages-list");
 const sourcesEmpty = document.getElementById("sources-empty");
 const pagesEmpty = document.getElementById("pages-empty");
 const wikiMeta = document.getElementById("wiki-meta");
+const statusChip = document.getElementById("status-chip");
 const sidebar = document.getElementById("sidebar");
+const sidebarBackdrop = document.getElementById("sidebar-backdrop");
 const toggleSidebar = document.getElementById("toggle-sidebar");
 const readerPane = document.getElementById("reader-pane");
 const readerTitle = document.getElementById("reader-title");
 const readerBody = document.getElementById("reader-body");
 const closeReader = document.getElementById("close-reader");
 const workspace = document.querySelector(".workspace");
-const appEl = document.querySelector(".app");
+const appEl = document.getElementById("app");
+const moreWrap = document.getElementById("more-wrap");
+const moreBtn = document.getElementById("more-btn");
+const moreMenu = document.getElementById("more-menu");
+const activityList = document.getElementById("activity-list");
+const activityFeed = document.getElementById("activity-feed");
 
 /** @type {{role: string, content: string}[]} */
 let history = [];
 let busy = false;
 /** @type {Record<string, {best_for: string, tool_capable: boolean}>} */
 let modelHints = {};
+/** @type {HTMLElement | null} */
+let workingBubble = null;
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderMarkdown(content) {
+  if (typeof marked === "undefined") return escapeHtml(content);
+  try {
+    if (typeof marked.parse === "function") {
+      return marked.parse(content, { async: false });
+    }
+    return marked(content);
+  } catch (_) {
+    return escapeHtml(content);
+  }
+}
 
 function setStatus(text, isError = false) {
   statusEl.textContent = text || "";
   statusEl.classList.toggle("error", Boolean(isError));
+}
+
+function updateEmptyState() {
+  if (!emptyState) return;
+  const hasMessages = messagesEl.querySelector(".msg");
+  emptyState.classList.toggle("hidden", Boolean(hasMessages));
 }
 
 function currentModelHint() {
@@ -48,27 +85,12 @@ function confirmAgentModel(eventLabel) {
   );
 }
 
-function formatToolTrace(trace) {
-  if (!trace || !trace.length) return "";
-  const lines = ["", "### Tool trace", ""];
-  for (const step of trace) {
-    if (step.type === "tool_call" || step.type === "hermes_xml" || step.type === "autofill") {
-      const args = JSON.stringify(step.args || {});
-      lines.push(
-        `- **[${step.iteration}] ${step.name}** (${step.type}/${step.mode || "?"}): \`${args.slice(0, 200)}\` → ${step.result_summary || ""}`
-      );
-    } else {
-      lines.push(`- **[${step.iteration || "-"}] ${step.type}**: ${step.summary || ""}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-const activityList = document.getElementById("activity-list");
-const activityFeed = document.getElementById("activity-feed");
-
 function clearActivity() {
   if (activityList) activityList.innerHTML = "";
+}
+
+function setActivityOpen(open) {
+  if (activityFeed) activityFeed.open = open;
 }
 
 function pushActivity(text, cls = "") {
@@ -76,23 +98,37 @@ function pushActivity(text, cls = "") {
   const li = document.createElement("li");
   if (cls) li.className = cls;
   li.textContent = text;
+  li.title = text;
   activityList.appendChild(li);
   activityList.scrollTop = activityList.scrollHeight;
-  if (activityFeed) activityFeed.open = true;
+  setActivityOpen(true);
 }
 
 function formatActivityEntry(entry) {
   if (!entry) return "";
   if (entry.type === "tool_call" || entry.type === "hermes_xml" || entry.type === "autofill") {
-    const args = entry.args ? JSON.stringify(entry.args).slice(0, 120) : "";
-    return `[${entry.iteration || "-"}] ${entry.type}/${entry.mode || "?"} ${entry.name || ""} ${args} → ${entry.result_summary || ""}`;
+    const summary = entry.result_summary || "";
+    return `${entry.name || "tool"} → ${summary || "ok"}`;
   }
-  return `[${entry.iteration || "-"}] ${entry.type}: ${entry.summary || ""}`;
+  return `${entry.type || "event"}: ${entry.summary || ""}`;
+}
+
+function showWorking(label = "Wiki is working…") {
+  clearWorking();
+  workingBubble = appendMessage("assistant", label, { working: true });
+}
+
+function clearWorking() {
+  if (workingBubble && workingBubble.parentNode) {
+    workingBubble.parentNode.removeChild(workingBubble);
+  }
+  workingBubble = null;
 }
 
 async function streamAgent(url, { method = "POST", headers = {}, body = null } = {}) {
   clearActivity();
-  pushActivity("stream starting…");
+  pushActivity("Starting…");
+  setActivityOpen(true);
   const res = await fetch(url, {
     method,
     headers: {
@@ -118,6 +154,7 @@ async function streamAgent(url, { method = "POST", headers = {}, body = null } =
         pushActivity(formatActivityEntry(step), step.ok === false ? "error" : "ok");
       }
     }
+    setActivityOpen(false);
     return data;
   }
 
@@ -150,22 +187,23 @@ async function streamAgent(url, { method = "POST", headers = {}, body = null } =
         if (eventName === "tool") {
           pushActivity(formatActivityEntry(data), data.ok === false ? "error" : "ok");
         } else {
-          pushActivity(`${eventName}: ${data.summary || JSON.stringify(data).slice(0, 160)}`);
+          pushActivity(`${eventName}: ${data.summary || JSON.stringify(data).slice(0, 80)}`);
         }
       } else if (eventName === "final") {
         finalPayload = data;
-        pushActivity("final received", "ok");
+        pushActivity("Done", "ok");
       } else if (eventName === "error") {
         throw new Error(data.error || "Agent stream error");
       }
     }
   }
+  setActivityOpen(false);
   if (!finalPayload) throw new Error("Stream ended without final event");
   return finalPayload;
 }
 
 function appendAgentResult(data, fallback) {
-  const body = (data.answer || data.summary || data.report || fallback || "Done") + formatToolTrace(data.tool_trace);
+  const body = data.answer || data.summary || data.report || fallback || "Done";
   appendMessage("assistant", body, {
     html: true,
     citations: data.citations || null,
@@ -179,19 +217,27 @@ function setBusy(state) {
   sendBtn.disabled = state;
   createWikiBtn.disabled = state;
   if (cleanWikiBtn) cleanWikiBtn.disabled = state;
-  if (compileWikiBtn) compileWikiBtn.disabled = state;
+  if (retryIngestBtn) retryIngestBtn.disabled = state;
+  if (maintainWikiBtn) maintainWikiBtn.disabled = state;
   promptEl.disabled = state;
   fileInput.disabled = state;
-  actionSelect.disabled = state;
+  if (toolModeSelect) toolModeSelect.disabled = state;
+  if (moreBtn) moreBtn.disabled = state;
 }
 
-function appendMessage(role, content, { html = false, citations = null, knowledgeGap = false, savedToWiki = null } = {}) {
+function appendMessage(role, content, {
+  html = false,
+  citations = null,
+  knowledgeGap = false,
+  savedToWiki = null,
+  working = false,
+} = {}) {
   const bubble = document.createElement("div");
-  bubble.className = `msg ${role}${knowledgeGap ? " gap" : ""}${savedToWiki && !knowledgeGap ? " saved" : ""}`;
+  bubble.className = `msg ${role}${knowledgeGap ? " gap" : ""}${savedToWiki && !knowledgeGap ? " saved" : ""}${working ? " working" : ""}`;
   const label = document.createElement("span");
   label.className = "role";
   label.textContent =
-    role === "user" ? "You" : role === "assistant" ? "Wiki" : role === "error" ? "Error" : "System";
+    role === "user" ? "You" : role === "assistant" ? "Agent" : role === "error" ? "Error" : "System";
   bubble.appendChild(label);
 
   if (knowledgeGap) {
@@ -209,7 +255,7 @@ function appendMessage(role, content, { html = false, citations = null, knowledg
   const body = document.createElement("div");
   body.className = "prose";
   if (html) {
-    body.innerHTML = typeof marked !== "undefined" ? marked.parse(content) : content;
+    body.innerHTML = renderMarkdown(content);
   } else {
     body.textContent = content;
   }
@@ -218,13 +264,52 @@ function appendMessage(role, content, { html = false, citations = null, knowledg
   if (citations && citations.length) {
     const cite = document.createElement("div");
     cite.className = "citations";
-    cite.textContent = "Cited: " + citations.join(", ");
+    const citeLabel = document.createElement("span");
+    citeLabel.className = "cite-label";
+    citeLabel.textContent = "Cited:";
+    cite.appendChild(citeLabel);
+    for (const path of citations) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = path;
+      btn.title = `Open ${path}`;
+      btn.addEventListener("click", () => openPage(path));
+      cite.appendChild(btn);
+    }
     bubble.appendChild(cite);
   }
 
   messagesEl.appendChild(bubble);
   messagesEl.scrollTop = messagesEl.scrollHeight;
+  updateEmptyState();
   return bubble;
+}
+
+function closeMoreMenu() {
+  if (!moreMenu || !moreBtn) return;
+  moreMenu.hidden = true;
+  moreBtn.setAttribute("aria-expanded", "false");
+}
+
+function toggleMoreMenu() {
+  if (!moreMenu || !moreBtn) return;
+  const open = moreMenu.hidden;
+  moreMenu.hidden = !open;
+  moreBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function isMobile() {
+  return window.matchMedia("(max-width: 960px)").matches;
+}
+
+function closeMobileSidebar() {
+  sidebar.classList.remove("open");
+  if (sidebarBackdrop) sidebarBackdrop.hidden = true;
+}
+
+function openMobileSidebar() {
+  sidebar.classList.add("open");
+  if (sidebarBackdrop) sidebarBackdrop.hidden = false;
 }
 
 async function loadModels() {
@@ -263,6 +348,18 @@ function requireModel() {
   return model;
 }
 
+function currentToolMode() {
+  const mode = (toolModeSelect && toolModeSelect.value) || "auto";
+  return ["auto", "native", "react"].includes(mode) ? mode : "auto";
+}
+
+function pageGroup(path) {
+  const cleaned = String(path || "").replace(/^wiki\//, "");
+  const parts = cleaned.split("/");
+  if (parts.length < 2) return "Root";
+  return parts[0];
+}
+
 async function refreshWikiLists() {
   const [statusRes, sourcesRes, pagesRes] = await Promise.all([
     fetch("/api/wiki/status"),
@@ -280,9 +377,13 @@ async function refreshWikiLists() {
     const li = document.createElement("li");
     const btn = document.createElement("button");
     btn.type = "button";
-    const flag = src.status === "pending" ? " · pending" : "";
-    btn.textContent = `${src.name}${flag} · ${src.mtime}`;
-    btn.title = src.name;
+    btn.textContent = src.name;
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = `${src.status === "pending" ? "Needs ingest · " : "Ingested · "}${src.mtime || ""}`.trim();
+    btn.appendChild(meta);
+    btn.title = `Open raw/${src.name}`;
+    btn.addEventListener("click", () => openPage(`raw/${src.name}`, btn));
     li.appendChild(btn);
     sourcesList.appendChild(li);
   }
@@ -290,25 +391,45 @@ async function refreshWikiLists() {
   pagesList.innerHTML = "";
   const pages = pagesData.pages || [];
   pagesEmpty.hidden = pages.length > 0;
+  const groups = new Map();
   for (const page of pages) {
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = page.title || page.name;
-    btn.dataset.path = page.path;
-    btn.addEventListener("click", () => openPage(page.path, btn));
-    li.appendChild(btn);
-    pagesList.appendChild(li);
+    const group = pageGroup(page.path);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(page);
+  }
+  for (const [group, items] of groups) {
+    if (groups.size > 1) {
+      const header = document.createElement("li");
+      header.className = "tree-group";
+      header.textContent = group;
+      pagesList.appendChild(header);
+    }
+    for (const page of items) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = page.title || page.name;
+      btn.dataset.path = page.path;
+      btn.addEventListener("click", () => openPage(page.path, btn));
+      li.appendChild(btn);
+      pagesList.appendChild(li);
+    }
   }
 
   if (status.exists) {
     const pending = status.pending_compile || 0;
-    wikiMeta.textContent = `${status.source_count} sources · ${status.page_count} pages` +
-      (pending ? ` · ${pending} pending compile` : "");
-    createWikiBtn.textContent = "Wiki ready";
+    wikiMeta.textContent =
+      `${status.source_count} sources · ${status.page_count} pages` +
+      (pending ? ` · ${pending} need ingest` : "");
+    createWikiBtn.hidden = true;
+    statusChip.textContent = pending ? `${pending} need ingest` : "Ready";
+    statusChip.className = `status-chip ${pending ? "pending" : "ready"}`;
   } else {
     wikiMeta.textContent = "No wiki yet";
+    createWikiBtn.hidden = false;
     createWikiBtn.textContent = "Create Wiki";
+    statusChip.textContent = "No wiki";
+    statusChip.className = "status-chip";
   }
 }
 
@@ -318,11 +439,17 @@ async function openPage(path, btn) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Could not open page");
     readerTitle.textContent = data.title || path;
-    readerBody.innerHTML = typeof marked !== "undefined" ? marked.parse(data.content || "") : data.content;
+    const content = data.content || "";
+    const looksMarkdown = /\.md$/i.test(path) || content.trimStart().startsWith("#") || content.trimStart().startsWith("---");
+    readerBody.innerHTML = looksMarkdown
+      ? renderMarkdown(content)
+      : `<pre>${escapeHtml(content)}</pre>`;
     readerPane.hidden = false;
     workspace.classList.add("split");
     pagesList.querySelectorAll("button").forEach((el) => el.classList.remove("active"));
+    sourcesList.querySelectorAll("button").forEach((el) => el.classList.remove("active"));
     if (btn) btn.classList.add("active");
+    if (isMobile()) closeMobileSidebar();
   } catch (err) {
     setStatus(err.message || String(err), true);
   }
@@ -332,33 +459,53 @@ closeReader.addEventListener("click", () => {
   readerPane.hidden = true;
   workspace.classList.remove("split");
   pagesList.querySelectorAll("button").forEach((el) => el.classList.remove("active"));
+  sourcesList.querySelectorAll("button").forEach((el) => el.classList.remove("active"));
 });
 
 toggleSidebar.addEventListener("click", () => {
-  if (window.matchMedia("(max-width: 960px)").matches) {
-    sidebar.classList.toggle("open");
+  if (isMobile()) {
+    if (sidebar.classList.contains("open")) closeMobileSidebar();
+    else openMobileSidebar();
   } else {
     sidebar.classList.toggle("collapsed");
     appEl.classList.toggle("sidebar-collapsed");
   }
 });
 
+if (sidebarBackdrop) {
+  sidebarBackdrop.addEventListener("click", closeMobileSidebar);
+}
+
+if (moreBtn) {
+  moreBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleMoreMenu();
+  });
+}
+
+document.addEventListener("click", (event) => {
+  if (moreWrap && !moreWrap.contains(event.target)) closeMoreMenu();
+});
+
 createWikiBtn.addEventListener("click", async () => {
   if (!requireModel()) return;
   setBusy(true);
-  setStatus("Creating wiki from Karpathy llm-wiki.md…");
+  setStatus("Creating wiki…");
+  showWorking("Creating wiki…");
   try {
     const res = await fetch("/api/wiki/create", { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Create failed");
+    clearWorking();
     appendMessage(
       "system",
-      data.message || "Wiki created. Attach sources to ingest, then ask questions.",
+      data.message || "Wiki created. Add a source — the agent will ingest it — then ask a question.",
       { html: true }
     );
     await refreshWikiLists();
     setStatus("Wiki ready");
   } catch (err) {
+    clearWorking();
     appendMessage("error", err.message || String(err));
     setStatus("Create failed", true);
   } finally {
@@ -366,9 +513,10 @@ createWikiBtn.addEventListener("click", async () => {
   }
 });
 
-cleanWikiBtn.addEventListener("click", async () => {
+async function runCleanWiki() {
+  closeMoreMenu();
   const ok = window.confirm(
-    "Delete the entire knowledge base?\n\nThis removes all uploaded sources and wiki pages. You will need to click Create Wiki again."
+    "Delete the entire knowledge base?\n\nThis removes all uploaded sources and wiki pages. You will need to create the wiki again."
   );
   if (!ok) return;
 
@@ -379,11 +527,13 @@ cleanWikiBtn.addEventListener("click", async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Clean failed");
     history = [];
-    messagesEl.innerHTML = "";
+    messagesEl.querySelectorAll(".msg").forEach((el) => el.remove());
+    updateEmptyState();
     closeReader.click();
+    clearActivity();
     appendMessage(
       "system",
-      data.message || "Knowledge base cleared. Click **Create Wiki** to start again.",
+      data.message || "Knowledge base cleared. Create a wiki to start again.",
       { html: true }
     );
     await refreshWikiLists();
@@ -394,7 +544,80 @@ cleanWikiBtn.addEventListener("click", async () => {
   } finally {
     setBusy(false);
   }
-});
+}
+
+async function runMaintainWiki() {
+  closeMoreMenu();
+  const model = requireModel();
+  if (!model) return;
+  if (!confirmAgentModel("maintain")) return;
+
+  setBusy(true);
+  appendMessage("user", "Maintain the wiki");
+  showWorking("Agent maintain running…");
+  setStatus("Agent maintain running…");
+  try {
+    const data = await streamAgent("/api/wiki/lint?stream=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, stream: true, tool_mode: currentToolMode() }),
+    });
+    clearWorking();
+    let detail = data.report || data.summary || "Maintain complete";
+    if (data.applied && data.applied.length) {
+      detail += "\n\n**Fixes applied:**\n" + data.applied.map((x) => `- ${x}`).join("\n");
+    }
+    appendAgentResult({ ...data, answer: detail }, "Maintain complete");
+    await refreshWikiLists();
+    setStatus("Maintain complete");
+  } catch (err) {
+    clearWorking();
+    appendMessage("error", err.message || String(err));
+    setStatus("Maintain failed", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runRetryIngest() {
+  closeMoreMenu();
+  const model = requireModel();
+  if (!model) return;
+  if (!confirmAgentModel("ingest")) return;
+  setBusy(true);
+  appendMessage("user", "Retry pending ingest");
+  showWorking("Agent ingest running…");
+  setStatus("Agent ingest running…");
+  try {
+    const data = await streamAgent("/api/wiki/compile?stream=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, stream: true, tool_mode: currentToolMode() }),
+    });
+    clearWorking();
+    let detail = data.summary || data.answer || "Ingest complete";
+    if (data.compiled && data.compiled.length) {
+      detail +=
+        "\n\n" +
+        data.compiled
+          .map((c) => `**${c.source}** (${c.mode || "ingested"}): ${c.summary || "done"}`)
+          .join("\n\n");
+    }
+    appendAgentResult({ ...data, answer: detail }, "Ingest complete");
+    await refreshWikiLists();
+    setStatus("Ingest finished");
+  } catch (err) {
+    clearWorking();
+    appendMessage("error", err.message || String(err));
+    setStatus("Retry ingest failed", true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+if (cleanWikiBtn) cleanWikiBtn.addEventListener("click", runCleanWiki);
+if (maintainWikiBtn) maintainWikiBtn.addEventListener("click", runMaintainWiki);
+if (retryIngestBtn) retryIngestBtn.addEventListener("click", runRetryIngest);
 
 fileInput.addEventListener("change", async () => {
   const file = fileInput.files && fileInput.files[0];
@@ -405,86 +628,27 @@ fileInput.addEventListener("change", async () => {
   if (!model) return;
 
   setBusy(true);
-  appendMessage("user", `Attach file: ${file.name}`);
+  appendMessage("user", `Add source: ${file.name}`);
+  showWorking("Agent ingesting source…");
   setStatus("Agent ingest running…");
   try {
     const body = new FormData();
     body.append("file", file);
     body.append("model", model);
     body.append("stream", "1");
+    body.append("tool_mode", currentToolMode());
     const data = await streamAgent("/api/wiki/ingest?stream=1", { method: "POST", body });
+    clearWorking();
     appendAgentResult(data, "Ingest complete.");
     if (data.maintain && data.maintain.summary) {
       appendMessage("system", "Auto-maintain:\n\n" + data.maintain.summary, { html: true });
     }
     await refreshWikiLists();
-    setStatus(`Ingest finished (${data.iterations || 0} tool calls, mode=${data.mode || "?"})`);
+    setStatus(`Ingest finished (${data.iterations || 0} steps)`);
   } catch (err) {
+    clearWorking();
     appendMessage("error", err.message || String(err));
-    setStatus("Attach failed", true);
-  } finally {
-    setBusy(false);
-  }
-});
-
-compileWikiBtn.addEventListener("click", async () => {
-  const model = requireModel();
-  if (!model) return;
-  if (!confirmAgentModel("ingest")) return;
-  setBusy(true);
-  appendMessage("user", "Compile / agent-ingest pending sources");
-  setStatus("Agent ingest for pending sources…");
-  try {
-    const data = await streamAgent("/api/wiki/compile?stream=1", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, stream: true }),
-    });
-    let detail = data.summary || data.answer || "Compile complete";
-    if (data.compiled && data.compiled.length) {
-      detail +=
-        "\n\n" +
-        data.compiled
-          .map((c) => `**${c.source}** (${c.mode || "compiled"}): ${c.summary || "done"}`)
-          .join("\n\n");
-    }
-    appendAgentResult({ ...data, answer: detail }, "Compile complete");
-    await refreshWikiLists();
-    setStatus("Compile finished");
-  } catch (err) {
-    appendMessage("error", err.message || String(err));
-    setStatus("Compile failed", true);
-  } finally {
-    setBusy(false);
-  }
-});
-
-actionSelect.addEventListener("change", async () => {
-  if (actionSelect.value !== "lint") return;
-  const model = requireModel();
-  actionSelect.value = "";
-  if (!model) return;
-  if (!confirmAgentModel("maintain")) return;
-
-  setBusy(true);
-  appendMessage("user", "Maintain / lint the wiki");
-  setStatus("Agent maintain running…");
-  try {
-    const data = await streamAgent("/api/wiki/lint?stream=1", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, stream: true }),
-    });
-    let detail = data.report || data.summary || "Lint complete";
-    if (data.applied && data.applied.length) {
-      detail += "\n\n**Fixes applied:**\n" + data.applied.map((x) => `- ${x}`).join("\n");
-    }
-    appendAgentResult({ ...data, answer: detail }, "Maintain complete");
-    await refreshWikiLists();
-    setStatus("Maintain complete");
-  } catch (err) {
-    appendMessage("error", err.message || String(err));
-    setStatus("Lint failed", true);
+    setStatus("Ingest failed", true);
   } finally {
     setBusy(false);
   }
@@ -501,25 +665,34 @@ form.addEventListener("submit", async (event) => {
   appendMessage("user", question);
   history.push({ role: "user", content: question });
   setBusy(true);
+  showWorking("Thinking…");
   setStatus("Agent ask running…");
   try {
     const data = await streamAgent("/api/chat?stream=1", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, question, history, stream: true }),
+      body: JSON.stringify({
+        model,
+        question,
+        history,
+        stream: true,
+        tool_mode: currentToolMode(),
+      }),
     });
+    clearWorking();
     appendAgentResult(data, "(empty answer)");
     history.push({ role: "assistant", content: data.answer || data.summary || "" });
     await refreshWikiLists();
     if (data.knowledge_gap) {
-      setStatus("Knowledge gap logged to wiki/gaps/");
+      setStatus("Knowledge gap logged");
     } else if (data.saved_to_wiki) {
       setStatus(`Answer saved to ${data.saved_to_wiki}`);
     } else {
-      setStatus(`Ready (${data.iterations || 0} tool calls, mode=${data.mode || "?"})`);
+      setStatus("Ready");
     }
   } catch (err) {
     history.pop();
+    clearWorking();
     appendMessage("error", err.message || String(err));
     setStatus("Chat failed", true);
   } finally {
@@ -535,11 +708,12 @@ promptEl.addEventListener("keydown", (event) => {
   }
 });
 
-appendMessage(
-  "system",
-  "Create Wiki → Attach file → **Compile into wiki** (copies real content from raw into wiki pages). Questions use **wiki + raw** evidence. Useful answers → `syntheses/`; missing coverage → `gaps/`.",
-  { html: true }
-);
+window.addEventListener("resize", () => {
+  if (!isMobile()) {
+    closeMobileSidebar();
+  }
+});
 
+updateEmptyState();
 loadModels();
 refreshWikiLists();

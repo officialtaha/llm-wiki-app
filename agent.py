@@ -477,17 +477,40 @@ def _autofill_ingest_gaps(
     return filled
 
 
+def _resolve_tool_mode(
+    tool_mode: str | None,
+    prefer_native_tools: bool | None,
+) -> tuple[str, bool, bool]:
+    """Return (tool_mode, prefer_native_tools, allow_react_fallback)."""
+    mode = (tool_mode or "").strip().lower()
+    if mode in {"react", "react_only"}:
+        return "react", False, False
+    if mode in {"native", "native_only"}:
+        return "native", True, False
+    # auto (default): native first, sticky ReAct fallback on failure
+    if prefer_native_tools is None:
+        prefer_native_tools = prefer_native_tools_from_env()
+    if not prefer_native_tools:
+        return "react", False, False
+    return "auto", True, True
+
+
 def run(
     event: str,
     model: str,
     payload: dict[str, Any] | None = None,
     *,
     prefer_native_tools: bool | None = None,
+    tool_mode: str | None = None,
     on_event: Any | None = None,
 ) -> dict[str, Any]:
     """Run the agent for one event. Returns answer/summary + tool_trace.
 
-    prefer_native_tools: None → read PREFER_NATIVE_TOOLS env (default true).
+    tool_mode: auto | native | react
+      - auto: native first, sticky ReAct fallback (default; also PREFER_NATIVE_TOOLS)
+      - native: native tool_calls only (no ReAct fallback)
+      - react: ReAct JSON / Hermes XML only
+    prefer_native_tools: legacy override when tool_mode is None/auto.
     on_event: optional callback(dict) invoked for each tool_trace entry as it is appended
     (used for SSE activity feeds).
     """
@@ -495,8 +518,9 @@ def run(
         raise RuntimeError("Wiki does not exist. Create it first.")
     if not (model or "").strip():
         raise ValueError("model is required")
-    if prefer_native_tools is None:
-        prefer_native_tools = prefer_native_tools_from_env()
+    tool_mode, prefer_native_tools, allow_react_fallback = _resolve_tool_mode(
+        tool_mode, prefer_native_tools
+    )
 
     schema = _load_schema()
     user_event = _format_event(event, payload)
@@ -515,11 +539,18 @@ def run(
                     logger.exception("on_event callback failed")
 
     tool_trace: list[dict[str, Any]] = _Trace()
-    # Sticky fallback: once native fails this run, stay on ReAct for all remaining iterations.
+    # Sticky fallback (auto only): once native fails this run, stay on ReAct.
     native_disabled = not prefer_native_tools
     mode = "react" if native_disabled else "native"
     react_retry_used = False
     final_text = ""
+    tool_trace.append(
+        {
+            "iteration": 0,
+            "type": "tool_mode",
+            "summary": f"tool_mode={tool_mode} (fallback={'on' if allow_react_fallback else 'off'})",
+        }
+    )
 
     for iteration in range(1, MAX_ITERATIONS + 1):
         tools = None if native_disabled else TOOL_DEFINITIONS
@@ -535,11 +566,16 @@ def run(
             )
         except LLMError as exc:
             err = str(exc).lower()
-            if not native_disabled and tools and (
-                "tool" in err
-                or "400" in err
-                or "unsupported" in err
-                or "empty content" in err
+            if (
+                allow_react_fallback
+                and not native_disabled
+                and tools
+                and (
+                    "tool" in err
+                    or "400" in err
+                    or "unsupported" in err
+                    or "empty content" in err
+                )
             ):
                 logger.warning(
                     "Native tools failed (%s); sticky switch to ReAct for rest of run",
@@ -885,6 +921,7 @@ def run(
         "event": event,
         "model": model,
         "mode": mode,
+        "tool_mode": tool_mode,
         "answer": final_text,
         "summary": final_text,
         "tool_trace": tool_trace,
